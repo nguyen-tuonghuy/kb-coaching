@@ -271,6 +271,22 @@ for(const name of ['index','training']){
       app.switchStatsTab('player');
     });
     assert.match(await page.locator('#statsPlayerExerciseSummary').textContent(),/Total de fautes directes0.*Taux de fautes directes0 %/);
+    await page.evaluate(()=>{
+      const app=window.KinballCoach.app;
+      for(const [id,date,faults] of [['s2','2026-10-04',null],['s3','2026-10-05',2]]){
+        app.statsState.sessionMap[id]={id,trained_on:date};
+        app.statsState.sessionExercises.push({session_id:id,exercise_id:'ex1'});
+        app.statsState.results.push({session_id:id,exercise_id:'ex1',player_id:'p1',successes:6,attempts:10,direct_faults:faults});
+      }
+      app.renderStatsPlayer();
+      app.renderStatsExercise();
+    });
+    for(const section of ['#statsPlayerEvolution','#statsExerciseEvolution']){
+      const chart=page.locator(`${section} svg[aria-label="Évolution du taux de fautes directes"]`);
+      assert.equal(await chart.locator('circle').count(),2);
+      assert.equal(await chart.locator('polyline').count(),0);
+    }
+    assert.match(await page.locator('#statsPlayerExerciseSummary').textContent(),/Échantillon : 2 fautes \/ 20 tentatives/);
     await page.evaluate(()=>window.KinballCoach.app.openPlayerPortal([{group_id:'test-group',group_name:'Groupe test',player_id:'p1',player_name:'Alice',stats_access:'group'}]));
     await page.locator('#playerPortal').waitFor({state:'visible'});
     assert.match(await page.locator('#playerPortalHomeTitle').textContent(),/Alice/);

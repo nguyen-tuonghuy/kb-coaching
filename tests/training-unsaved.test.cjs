@@ -48,7 +48,7 @@ function store({writable=false}={}){
   const clone=value=>JSON.parse(JSON.stringify(value));
   const client={
     from(table){
-      const filters=[];let mode='select',values,single=false;
+      const filters=[];let mode='select',values,single=false,columns='';
       const query=new Proxy({}, {get(_,method){
         if(method==='then')return async(resolve,reject)=>{
           try{
@@ -73,10 +73,13 @@ function store({writable=false}={}){
               return;
             }
             if(mode==='update')rows.forEach(row=>Object.assign(row,values));
-            resolve({data:clone(single?rows[0]||null:rows),error:null});
+            const projected=table==='training_results'&&columns.includes('training_sessions!inner')
+              ?rows.map(row=>({...row,session:{version:tables.training_sessions.find(s=>s.id===row.session_id)?.version}})):rows;
+            resolve({data:clone(single?projected[0]||null:projected),error:null});
           }catch(e){reject(e)}
         };
         return (...args)=>{
+          if(method==='select')columns=args[0];
           if(method==='eq')filters.push(row=>row[args[0]]===args[1]);
           if(method==='in')filters.push(row=>args[1].includes(row[args[0]]));
           if(method==='single'||method==='maybeSingle')single=true;
@@ -168,10 +171,22 @@ function store({writable=false}={}){
           .concat((req.p_exercises||[]).map(row=>({session_id:id,exercise_id:row.exercise_id,position:row.position,
             variant:row.variant??null,target:row.target??null,focus:row.focus??null,
             occurrence_id:occurrencesByStatsPosition.get(row.position)||null,exercise:EXERCISE})));
-        tables.training_results=(tables.training_results||[]).filter(row=>row.session_id!==id)
-          .concat((req.p_results||[]).map(row=>({session_id:id,occurrence_id:row.occurrence_id,exercise_id:row.exercise_id,player_id:row.player_id,
-            successes:row.successes??null,attempts:row.attempts??null,direct_faults:row.direct_faults??null,
-            numeric_value:row.numeric_value??null,note:row.note??null,variant:null,result_version:1})));
+        for(const row of req.p_results||[]){
+          const prior=tables.training_results.find(item=>item.session_id===id&&item.variant==null&&item.player_id===row.player_id
+            &&(item.occurrence_id===row.occurrence_id||(!item.occurrence_id&&item.exercise_id===row.exercise_id)));
+          if(row.delete_result){
+            tables.training_results=tables.training_results.filter(item=>item!==prior);
+            continue;
+          }
+          const value={session_id:id,occurrence_id:row.occurrence_id,exercise_id:row.exercise_id,player_id:row.player_id,
+            successes:row.successes??null,attempts:row.attempts??null,direct_faults:Object.hasOwn(row,'direct_faults')?row.direct_faults:prior?.direct_faults??null,
+            numeric_value:row.numeric_value??null,note:row.note??null,variant:null};
+          if(prior){
+            if(Object.keys(value).some(key=>prior[key]!==value[key])){
+              Object.assign(prior,value,{id:prior.id||`result-${nextId++}`,result_version:(prior.result_version||0)+1});
+            }
+          }else tables.training_results.push({...value,id:`result-${nextId++}`,result_version:1});
+        }
       };
       if(!req.p_session_id){
         const teamInWorkspace=tables.teams.some(team=>team.id===req.p_team_id&&team.workspace_id===req.p_workspace_id);
@@ -193,6 +208,13 @@ function store({writable=false}={}){
       if(!teamInWorkspace)return {data:null,error:{message:'Équipe hors du workspace de la séance'}};
       if(req.p_force!==true&&req.p_expected_version!==row.version){
         return {data:[{status:'conflict',session_id:null,version:null,updated_at:row.updated_at,remote_version:row.version}],error:null};
+      }
+      for(const item of req.p_results||[]){
+        const prior=tables.training_results.find(value=>value.session_id===row.id&&value.variant==null
+          &&value.occurrence_id===item.occurrence_id&&value.player_id===item.player_id);
+        if((prior?.id??null)!==(item.expected_result_id??null)||(prior?.result_version??null)!==(item.expected_result_version??null)){
+          return {data:null,error:{code:'40001',message:'Un résultat a changé'}};
+        }
       }
       Object.assign(row,{group_id:req.p_group_id,team_id:req.p_team_id,trained_on:req.p_trained_on||row.trained_on,
         label:req.p_label,theme:req.p_theme,duration_minutes:req.p_duration_minutes,notes:req.p_notes});
@@ -630,6 +652,106 @@ test('direct faults validate before cloud autosave and reload as zero',async t=>
   for(const result of Object.values(olderDraft.resultDraft))delete result.directFaults;
   await app.applyTrainingEditorDocument(olderDraft,{loadPlayers:false,reuseResultMeta:true});
   assert.equal(ui.page.$('.tr-direct-faults').value,'0','a pre-feature draft cannot reset the recorded count');
+});
+
+test('a synchronized checkpoint can restore faults using the result versions acknowledged by its own saves',async t=>{
+  const ui={};t.after(()=>ui.page?.close());
+  const app=await open(ui,{existing:true});
+  const fault=()=>ui.page.$('.tr-direct-faults');
+  fault().value='0';
+  await app.saveTrainingSession();
+  const read=()=>ui.tablesRef.training_results.find(row=>row.player_id==='p1');
+  const identity=app.trainingDraftIdentity();
+  const initialVersion=read().result_version;
+  assert.equal(app.checkpointTrainingLocalDraft('Avant correction').ok,true);
+  fault().value='2';
+  await app.saveTrainingSession();
+  const updatedVersion=read().result_version;
+  assert.equal(updatedVersion,initialVersion+1);
+  assert.equal(app.trainingLocalState.store.read(identity).record.synchronized,true);
+  assert.equal(app.trainingLocalState.store.list(identity).records.length,0);
+  await app.editTrainingSessionById('s1',{skipRecovery:true});
+  app.openTrainingLocalHistory();
+  ui.page.$('#trainingRecoveryBody [data-restore]').click();
+  await settle();
+  assert.equal(fault().value,'0');
+  await app.saveTrainingSession();
+  const request=rpcCalls(ui).at(-1).values;
+  assert.equal(request.p_force,false);
+  assert.equal(request.p_results[0].expected_result_version,updatedVersion);
+  assert.equal(read().direct_faults,0);
+  assert.equal(read().result_version,updatedVersion+1);
+});
+
+test('a newer cloud result blocks recovery or retry without discarding the draft or checkpoint',async t=>{
+  const ui={};t.after(()=>ui.page?.close());
+  const app=await open(ui,{existing:true});
+  const fault=()=>ui.page.$('.tr-direct-faults');
+  fault().value='0';
+  await app.saveTrainingSession();
+  app.checkpointTrainingLocalDraft('Avant correction');
+  fault().value='1';
+  await app.saveTrainingSession();
+  const identity=app.trainingDraftIdentity();
+  const official=ui.tablesRef.training_results.find(row=>row.player_id==='p1');
+  const session=ui.tablesRef.training_sessions[0];
+  // An external result change after this editor read its optimistic token.
+  official.direct_faults=2;
+  official.result_version+=1;
+  app.openTrainingLocalHistory();
+  ui.page.$('#trainingRecoveryBody [data-restore]').click();
+  await settle();
+  assert.equal(fault().value,'0');
+  await app.saveTrainingSession();
+  assert.equal(rpcCalls(ui).at(-1).values.p_force,false);
+  assert.equal(official.direct_faults,2);
+  assert.equal(app.trainingCloudState.conflict.resultConflict,true);
+  assert.equal(recoveryButton(ui,'Écraser avec ma version'),undefined);
+  const pending=app.trainingLocalState.store.read(identity).record;
+  assert.equal(Object.values(pending.document.resultDraft)[0].directFaults,'0');
+  assert.ok(pending.history.some(entry=>entry.retained));
+  const calls=rpcCalls(ui).length;
+  await runCloudAutosave(ui);
+  assert.equal(rpcCalls(ui).length,calls);
+  session.version+=1;
+  session.updated_at='2026-03-04T12:00:00Z';
+  await app.restoreTrainingDraftRecord(pending);
+  assert.match(ui.page.$('#trainingRecoveryTitle').textContent,/Deux versions/);
+  await app.restoreTrainingDraftRecord(pending,{acceptConflict:true});
+  await app.saveTrainingSession();
+  assert.equal(rpcCalls(ui).at(-1).values.p_expected_version,pending.baseVersion);
+  assert.equal(official.direct_faults,2);
+});
+
+test('restoring a draft edited during a successful save uses the new result version',async t=>{
+  const ui={};t.after(()=>ui.page?.close());
+  const app=await open(ui,{existing:true});
+  ui.page.$('.tr-direct-faults').value='0';
+  await app.saveTrainingSession();
+  let release,signal;
+  const delayed=new Promise(resolve=>{release=resolve});
+  const sent=new Promise(resolve=>{signal=resolve});
+  const rpc=app.db.rpc.bind(app.db);
+  app.db.rpc=async(name,args)=>{
+    if(name!=='save_training_session_with_attendance_choices')return rpc(name,args);
+    signal();
+    await delayed;
+    return rpc(name,args);
+  };
+  ui.page.$('.tr-direct-faults').value='1';
+  const saving=app.saveTrainingSession();
+  await sent;
+  ui.page.$('.tr-direct-faults').value='2';
+  release();
+  await saving;
+  const row=ui.tablesRef.training_results[0];
+  const afterSaveVersion=row.result_version;
+  const draft=serializedDraft(app);
+  await app.restoreTrainingDraftRecord(draft);
+  assert.equal(ui.page.$('.tr-direct-faults').value,'2');
+  await app.saveTrainingSession();
+  assert.equal(rpcCalls(ui).at(-1).values.p_results[0].expected_result_version,afterSaveVersion);
+  assert.equal(row.direct_faults,2);
 });
 
 test('a deleted block can be undone with all of its content',async t=>{

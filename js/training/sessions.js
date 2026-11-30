@@ -601,7 +601,7 @@ app.trainingResultsChangedDuringSave = function trainingResultsChangedDuringSave
   return false;
 };
 
-app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointReason='',preserveCurrent=false,scheduleCloud=true}={}){
+app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointReason='',preserveCurrent=false,scheduleCloud=true,synchronized=false,advanceCheckpoint=null}={}){
   const local=app.trainingLocalState;
   if(local.timer){clearTimeout(local.timer);local.timer=null}
   if(local.suppressed||local.groupTransition||app.$('#trainingSession')?.classList.contains('hidden'))return {ok:true,skipped:true};
@@ -611,7 +611,7 @@ app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointRe
   if(scheduleCloud&&!app.trainingSaveInFlight)app.scheduleTrainingCloudSave();
   const document=app.trainingEditorDocument(),candidate=app.trainingDraftCandidate(document);
   if(!candidate)return {ok:false,kind:'context'};
-  const result=local.store.write(candidate,{checkpointReason,preserveCurrent});
+  const result=local.store.write(candidate,{checkpointReason,preserveCurrent,synchronized,advanceCheckpoint});
   if(!result.ok){
     if(result.kind==='conflict'){
       app.registerTrainingTabConflict({draftId:local.draftId,sessionId:app.trainingState.currentSessionId||null,revision:result.record?.revision,ownerTabId:result.record?.ownerTabId,savedAt:result.record?.savedAt});
@@ -623,7 +623,7 @@ app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointRe
   }
   local.revision=result.record.revision;local.conflict=null;
   if(checkpointReason)local.lastCheckpointAt=Date.now();
-  app.setTrainingLocalStatus(`Brouillon sauvegardé sur cet appareil à ${app.trainingLocalTime(result.record.savedAt)}`,'local');
+  if(!synchronized)app.setTrainingLocalStatus(`Brouillon sauvegardé sur cet appareil à ${app.trainingLocalTime(result.record.savedAt)}`,'local');
   app.$('#openTrainingLocalHistory')?.classList.toggle('hidden',!result.record.history.length);
   local.channel?.postMessage({draftId:local.draftId,sessionId:result.record.sessionId,revision:local.revision,ownerTabId:local.tabId,savedAt:result.record.savedAt});
   return result;
@@ -655,6 +655,22 @@ app.removeCurrentTrainingLocalDraft = function removeCurrentTrainingLocalDraft()
   return result;
 };
 
+app.settleTrainingLocalDraft = function settleTrainingLocalDraft(advanceCheckpoint=null){
+  const identity=app.trainingDraftIdentity();
+  const local=app.trainingLocalState;
+  const record=identity?local.store.read(identity).record:null;
+  if(record?.synchronized&&!advanceCheckpoint)return {ok:true};
+  if(record?.history.some(entry=>entry.retained)){
+    return app.persistTrainingLocalDraft({scheduleCloud:false,synchronized:true,advanceCheckpoint});
+  }
+  const removed=app.removeCurrentTrainingLocalDraft();
+  if(removed.ok){
+    local.revision=0;
+    app.$('#openTrainingLocalHistory')?.classList.add('hidden');
+  }
+  return removed;
+};
+
 // Les événements de cycle de vie ne doivent pas recréer un brouillon après une
 // synchronisation réussie. Une sauvegarde en vol reste toutefois conservatrice :
 // sa réponse peut échouer ou ne pas encore couvrir une modification récente.
@@ -665,10 +681,9 @@ app.reconcileTrainingLocalDraft = function reconcileTrainingLocalDraft({checkpoi
     return app.persistTrainingLocalDraft({checkpointReason,scheduleCloud});
   }
   if(local.timer){clearTimeout(local.timer);local.timer=null}
-  const removed=app.removeCurrentTrainingLocalDraft();
+  const removed=app.settleTrainingLocalDraft();
   if(removed.ok){
-    local.revision=0;local.conflict=null;
-    app.$('#openTrainingLocalHistory')?.classList.add('hidden');
+    local.conflict=null;
     app.refreshTrainingLocalHome?.();
   }
   return removed;
@@ -820,9 +835,9 @@ app.showTrainingCloudConflictBanner=function showTrainingCloudConflictBanner(){
 app.hideTrainingCloudConflictBanner=function hideTrainingCloudConflictBanner(){
   app.$('#trainingCloudConflictNotice')?.classList.add('hidden');
 };
-app.registerTrainingCloudConflict=function registerTrainingCloudConflict(remoteUpdatedAt){
+app.registerTrainingCloudConflict=function registerTrainingCloudConflict(remoteUpdatedAt,{resultConflict=false}={}){
   const cloud=app.trainingCloudState;
-  cloud.conflict={remoteUpdatedAt:remoteUpdatedAt||null};
+  cloud.conflict={remoteUpdatedAt:remoteUpdatedAt||null,resultConflict};
   app.stopTrainingCloudTimers();
   app.setTrainingCloudStatus('conflict');
   app.showTrainingCloudConflictBanner();
@@ -958,7 +973,9 @@ app.restoreTrainingDraftRecord = async function restoreTrainingDraftRecord(recor
       const keep=document.createElement('button');keep.type='button';keep.className='ghost';keep.textContent='Garder le brouillon';keep.onclick=app.closeTrainingRecoveryDialog;app.$('#trainingRecoveryActions').append(copy,keep);return;
     }
   }
-  if(record.sessionId&&source&&!acceptConflict&&record.baseUpdatedAt&&source.updated_at&&record.baseUpdatedAt!==source.updated_at){
+  const changed=(record.baseVersion!=null&&source?.version!=null&&record.baseVersion!==source.version)
+    ||(record.baseUpdatedAt&&source?.updated_at&&record.baseUpdatedAt!==source.updated_at);
+  if(record.sessionId&&source&&!acceptConflict&&changed){
     app.openTrainingRecoveryDialog('Deux versions de cette séance existent','La séance enregistrée sur le cloud a été modifiée depuis la création de ce brouillon. Aucun écrasement ne sera effectué automatiquement.');
     const body=app.$('#trainingRecoveryBody');
     body.innerHTML=`<div class="warning"><strong>Version locale</strong><div class="small">Sauvegardée le ${app.escapeHtml(new Date(record.savedAt).toLocaleString('fr-FR'))}</div></div><div class="trainingRecoveryItem" style="margin-top:9px"><strong>Version cloud</strong><div class="small">Enregistrée le ${app.escapeHtml(new Date(source.updated_at).toLocaleString('fr-FR'))}</div></div>`;
@@ -979,7 +996,7 @@ app.restoreTrainingDraftRecord = async function restoreTrainingDraftRecord(recor
     app.trainingState.sessionWorkspaceId=source.workspace_id??null;
     app.trainingState.sessionTeamId=source.team_id??null;
   }
-  app.beginTrainingLocalDraft({draftId:record.draftId,revision:record.revision,baseUpdatedAt:asCopy?null:record.baseUpdatedAt,baseVersion:asCopy?null:(source?.version??record.baseVersion),sourceSessionId:asCopy?(record.sessionId||record.sourceSessionId):record.sourceSessionId});
+  app.beginTrainingLocalDraft({draftId:record.draftId,revision:record.revision,baseUpdatedAt:asCopy?null:record.baseUpdatedAt,baseVersion:asCopy?null:record.baseVersion,sourceSessionId:asCopy?(record.sessionId||record.sourceSessionId):record.sourceSessionId});
   const restoredDocument=asCopy
     ?app.rekeyTrainingEditorDocument(record.document,record.sessionId||record.sourceSessionId||null)
     :record.document;
@@ -997,9 +1014,24 @@ app.renderTrainingDraftRecoveryList = function renderTrainingDraftRecoveryList(r
     const item=document.createElement('div');item.className='trainingRecoveryItem';
     const saved=record.savedAt?new Date(record.savedAt).toLocaleString('fr-FR'):'date inconnue';
     item.innerHTML=`<div class="trainingRecoveryItemHead"><div><strong>${app.escapeHtml(record.meta?.theme||'Séance sans thème')}</strong><div class="small">${app.escapeHtml(record.meta?.groupName||'Groupe non indiqué')}${record.meta?.date?' · '+app.escapeHtml(record.meta.date):''}</div><div class="small">Sauvegardé le ${app.escapeHtml(saved)} · ${record.meta?.blockCount||0} bloc${record.meta?.blockCount===1?'':'s'}</div></div></div><div class="trainingRecoveryItemActions"><button class="primary" type="button" data-restore>${history?'Restaurer cette version':'Restaurer le brouillon'}</button>${history?'':'<button class="ghost dangerAction" type="button" data-delete>Supprimer ce brouillon</button>'}</div>`;
-    item.querySelector('[data-restore]').onclick=()=>{
+    item.querySelector('[data-restore]').onclick=async()=>{
       if(history){
-        app.checkpointTrainingLocalDraft('Avant restauration d’une version');
+        if(!app.trainingLeaseCanMutate())return;
+        const loadToken=app.trainingState.editorLoadToken;
+        let cloudVersion=null;
+        if(record.sessionId){
+          try{cloudVersion=(await app.fetchTrainingSessionParent(record.sessionId))?.version}
+          catch(error){app.$('#trainingRecoveryStatus').textContent=error.message;return}
+        }
+        if(loadToken!==app.trainingState.editorLoadToken||!app.trainingLeaseCanMutate()
+          ||!item.isConnected||app.$('#trainingRecoveryPopup').classList.contains('hidden'))return;
+        if(app.trainingSaveInFlight||app.trainingCloudState.conflict
+          ||record.sessionId!==app.trainingState.currentSessionId||record.baseVersion!==app.trainingLocalState.baseVersion
+          ||record.baseVersion!==cloudVersion){
+          app.$('#trainingRecoveryStatus').textContent='Cette version locale repose sur une autre version cloud. Elle est conservée sur cet appareil.';
+          return;
+        }
+        if(!app.checkpointTrainingLocalDraft('Avant restauration d’une version').ok)return;
         app.applyTrainingEditorDocument(record.document).then(()=>{app.persistTrainingLocalDraft({checkpointReason:'Version restaurée'});app.closeTrainingRecoveryDialog()}).catch(error=>{app.$('#trainingRecoveryStatus').textContent=error.message});
       }else app.restoreTrainingDraftRecord(record).catch(error=>{app.openTrainingRecoveryDialog('Restauration impossible',error.message)});
     };
@@ -1027,7 +1059,8 @@ app.openTrainingLocalHistory = function openTrainingLocalHistory(){
   const identity=app.trainingDraftIdentity();if(!identity)return;
   const result=app.trainingLocalState.store.read(identity);if(!result.ok||!result.record?.history.length)return;
   const current=result.record;
-  const records=[...current.history].reverse().map((entry,index)=>({...current,draftId:`history-${index}`,savedAt:entry.savedAt,document:entry.document,history:[],meta:app.trainingDraftMeta(entry.document)}));
+  const records=[...current.history].reverse().map((entry,index)=>({...current,draftId:`history-${index}`,savedAt:entry.savedAt,document:entry.document,
+    sessionId:entry.sessionId,baseVersion:entry.baseVersion,history:[],meta:app.trainingDraftMeta(entry.document)}));
   app.renderTrainingDraftRecoveryList(records,{history:true});
 };
 
@@ -2724,13 +2757,15 @@ app.duplicateTrainingSessionById = async function duplicateTrainingSessionById(s
 };
 
 app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{skipRecovery=false}={}){
-  const source=app.trainingState.recentSessions.find(s=>s.id===sessionId);
+  let source=app.trainingState.recentSessions.find(s=>s.id===sessionId);
   if(!source)return;
   const loadToken=++app.trainingState.editorLoadToken;
   if(app.trainingLeaseState.sessionId!==sessionId)await app.releaseTrainingSessionLease();
   if(loadToken!==app.trainingState.editorLoadToken)return;
 
-  const [{data:attendance,error:ae},{data:sessionExercises,error:xe},{data:results,error:re},{data:occurrences,error:oe},{data:tacticalDiagrams,error:te}]=await Promise.all([
+  const archive=app.trainingLocalState.store.list({userId:app.currentUser?.id,workspaceId:app.state.workspaceId,includeSynchronized:true})
+    .records.find(record=>record.synchronized&&record.sessionId===sessionId);
+  const [{data:attendance,error:ae},{data:sessionExercises,error:xe},{data:results,error:re},{data:occurrences,error:oe},{data:tacticalDiagrams,error:te},parent]=await Promise.all([
     app.db.from('training_attendance').select('player_id,present').eq('session_id',sessionId),
     app.db.from('training_session_exercises')
       .select('position,variant,target,focus,occurrence_id,exercise:exercises!training_session_exercises_exercise_id_fkey(id,name,category,category_id,copied_from_exercise_id,measurement_type,description,objective,attack_instruction,defense_instruction)')
@@ -2739,10 +2774,12 @@ app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{
       .select('id,occurrence_id,exercise_id,player_id,successes,attempts,direct_faults,numeric_value,note,variant,result_version')
       .eq('session_id',sessionId),
     app.db.from('training_exercise_occurrences').select('id').eq('session_id',sessionId).eq('active',true),
-    app.db.from('training_tactical_diagrams').select('id,occurrence_id,document,position,version,updated_at').eq('session_id',sessionId).order('position',{ascending:true})
+    app.db.from('training_tactical_diagrams').select('id,occurrence_id,document,position,version,updated_at').eq('session_id',sessionId).order('position',{ascending:true}),
+    archive?app.fetchTrainingSessionParent(sessionId):null
   ]);
   if(loadToken!==app.trainingState.editorLoadToken)return;
   if(ae)throw ae;if(xe)throw xe;if(re)throw re;if(oe)throw oe;
+  if(parent)source=parent;
 
   app.trainingState.currentSessionId=sessionId;
   app.trainingState.sessionGroupId=source.group_id;
@@ -2817,7 +2854,8 @@ app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{
   app.$('#trainingSession').classList.remove('hidden');
   window.scrollTo({top:0,behavior:'instant'});
   app.markTrainingSessionBaseline();
-  app.beginTrainingLocalDraft({baseVersion:source.version??null,baseUpdatedAt:source.updated_at||null});
+  app.beginTrainingLocalDraft({draftId:archive?.draftId,revision:archive?.revision,baseVersion:source.version??null,baseUpdatedAt:source.updated_at||null});
+  if(archive)app.$('#openTrainingLocalHistory')?.classList.remove('hidden');
   if(!app.trainingLeaseCanMutate())await app.acquireTrainingSessionLease(sessionId);
   if(!skipRecovery)app.offerTrainingDraftRecovery({sessionId});
   app.resetTrainingAttendancePoll?.();
@@ -2867,7 +2905,27 @@ app.showTrainingSaveConflict = function showTrainingSaveConflict(remoteUpdatedAt
   // Copie : nouvelle séance sans lien de version vers une séance existante.
   const copy=document.createElement('button');copy.type='button';copy.className='ghost';copy.textContent='Enregistrer comme copie';copy.onclick=async()=>{const sourceSessionId=app.trainingState.currentSessionId;const copyDocument=app.rekeyTrainingEditorDocument(app.trainingEditorDocument(),sourceSessionId);app.closeTrainingRecoveryDialog();await app.releaseTrainingSessionLease();app.trainingState.currentSessionId=null;app.resetTrainingSessionContext();app.trainingLocalState.baseUpdatedAt=null;app.trainingLocalState.baseVersion=null;app.setTrainingLeaseStatus('idle');await app.applyTrainingEditorDocument(copyDocument,{loadPlayers:false});app.saveTrainingSession({forceOverwrite:true}).catch(error=>app.handleError('save training copy',error))};
   const overwrite=document.createElement('button');overwrite.type='button';overwrite.className='primary';overwrite.textContent='Écraser avec ma version';overwrite.onclick=()=>{app.closeTrainingRecoveryDialog();app.trainingLocalState.conflict=false;app.saveTrainingSession({forceOverwrite:true}).catch(error=>app.handleError('overwrite training session',error))};
-  actions.append(stay,cloud,copy,overwrite);
+  actions.append(stay,cloud,copy);
+  if(!app.trainingCloudState.conflict?.resultConflict)actions.append(overwrite);
+};
+
+// Advance a checkpoint only along the acknowledged version chain of this
+// draft. Its values stay historical, but the next save still uses real tokens.
+app.advanceTrainingCheckpoint = function advanceTrainingCheckpoint(entry,saved,result,changes){
+  if(entry.sessionId!==saved.p_session_id||entry.baseVersion!==saved.p_expected_version)return entry;
+  const document=entry.document;
+  const resultMeta={...document.resultMeta};
+  const exercises=new Map(document.sessionExercises.map(ex=>[ex.occurrenceId,ex.localKey]));
+  for(const {row,before,after} of changes){
+    const localKey=exercises.get(row.occurrence_id);
+    if(!localKey)continue;
+    const key=app.trainingDraftKey(localKey,row.player_id);
+    const current=resultMeta[key];
+    if((current?.id??null)!==before.id||(current?.version??null)!==before.version)return entry;
+    if(after)resultMeta[key]=after;
+    else delete resultMeta[key];
+  }
+  return {...entry,sessionId:result.session_id,baseVersion:result.version,document:{...document,resultMeta}};
 };
 
 app.trainingSavePromise=null;
@@ -3101,11 +3159,25 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
       void app.refreshTrainingAttendancePoll?.();
     }
     app.trainingState.persistedOccurrenceIds=new Set(occurrences.map(item=>item.id));
+    const changes=[];
     if(results.length){
-      const {data:stored,error}=await app.db.from('training_results').select('id,occurrence_id,player_id,result_version,variant').eq('session_id',result.session_id);
+      const {data:stored,error}=await app.db.from('training_results')
+        .select('id,occurrence_id,player_id,result_version,variant,session:training_sessions!inner(version)').eq('session_id',result.session_id);
       if(error)throw error;
       if(operationEpoch!==lease.epoch)return;
       const byKey=new Map((stored||[]).filter(row=>row.occurrence_id&&row.variant==null).map(row=>[`${row.occurrence_id}:${row.player_id}`,row]));
+      if((stored||[]).some(row=>row.session?.version!==result.version)){
+        throw {code:'40001',message:'Les résultats cloud ont changé pendant la synchronisation.'};
+      }
+      for(const row of results){
+        const remote=byKey.get(`${row.occurrence_id}:${row.player_id}`);
+        const before={id:row.expected_result_id??null,version:row.expected_result_version??null};
+        const matches=row.delete_result?!remote:remote&&(before.id
+          ?remote.id===before.id&&(remote.result_version===before.version||remote.result_version===before.version+1)
+          :remote.result_version===1);
+        if(!matches)throw {code:'40001',message:'Les résultats cloud ont changé pendant la synchronisation.'};
+        changes.push({row,before,after:remote?{id:remote.id,version:remote.result_version}:null});
+      }
       for(const ex of saveDocument.sessionExercises)for(const playerId of presentIds){
         const key=app.trainingDraftKey(ex.localKey,playerId);
         const row=byKey.get(`${ex.occurrenceId}:${playerId}`);
@@ -3138,15 +3210,17 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     app.clearTrainingCloudConflict();
     app.trainingCloudState.backoffMs=0;
     app.trainingSessionBaseline=saveSnapshot;
+    const advanceCheckpoint=!saveArgs.p_force&&!transferring
+      ?entry=>app.advanceTrainingCheckpoint(entry,saveArgs,result,changes):null;
     const currentSnapshot=app.trainingSessionSnapshot();
     if(currentSnapshot===saveSnapshot&&!app.trainingResultsChangedDuringSave(saveDocument)){
-      const removed=app.removeCurrentTrainingLocalDraft();
-      if(removed.ok){app.trainingLocalState.revision=0;app.setTrainingLocalStatus('Séance enregistrée sur le cloud','cloud');app.$('#openTrainingLocalHistory')?.classList.add('hidden');app.refreshTrainingLocalHome()}
+      const settled=app.settleTrainingLocalDraft(advanceCheckpoint);
+      if(settled.ok){app.setTrainingLocalStatus('Séance enregistrée sur le cloud','cloud');app.refreshTrainingLocalHome()}
       app.setTrainingCloudStatus('saved');
     }else{
       // Des modifications sont arrivées pendant la RPC : on conserve le brouillon et on
       // reprogramme l'envoi des nouvelles modifications (le snapshot initial est enregistré).
-      app.persistTrainingLocalDraft({checkpointReason:'Modifications pendant l’enregistrement',scheduleCloud:false});
+      app.persistTrainingLocalDraft({checkpointReason:'Modifications pendant l’enregistrement',scheduleCloud:false,advanceCheckpoint});
       app.setTrainingCloudStatus('pending');
       app.scheduleTrainingCloudSave();
     }
@@ -3155,6 +3229,11 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     return result;
   }catch(e){
     app.persistTrainingLocalDraft({scheduleCloud:false});
+    if(e?.code==='40001'){
+      app.registerTrainingCloudConflict(null,{resultConflict:true});
+      if(!autosave)app.showTrainingSaveConflict(null);
+      return;
+    }
     const leaseLost=e?.code==='55000'||/Bail d.edition|verrou/i.test(e?.message||'');
     const message=e?.message||String(e);
     if(leaseLost&&existingSessionId)await app.loseTrainingSessionLease();

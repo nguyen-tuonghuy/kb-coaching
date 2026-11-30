@@ -54,7 +54,7 @@
       }catch(error){return {ok:false,kind:'storage',key,error}}
     };
 
-    const list=({userId,workspaceId})=>{
+    const list=({userId,workspaceId,includeSynchronized=false})=>{
       const records=[],unreadable=[];
       try{
         for(let i=0;i<storage.length;i+=1){
@@ -65,14 +65,15 @@
           const parsed=parse(raw,key);
           if(!parsed.ok){unreadable.push(parsed);continue}
           const record=parsed.record;
-          if(record.userId===String(userId||'')&&record.workspaceId===String(workspaceId||''))records.push(record);
+          if(record.userId===String(userId||'')&&record.workspaceId===String(workspaceId||'')
+            &&(includeSynchronized||!record.synchronized))records.push(record);
         }
         records.sort((a,b)=>Date.parse(b.savedAt||0)-Date.parse(a.savedAt||0));
         return {ok:true,records:clone(records),unreadable};
       }catch(error){return {ok:false,kind:'storage',error,records:[],unreadable}}
     };
 
-    const write=(candidate,{checkpointReason='',preserveCurrent=false}={})=>{
+    const write=(candidate,{checkpointReason='',preserveCurrent=false,synchronized=false,advanceCheckpoint=null}={})=>{
       const identity={userId:candidate.userId,workspaceId:candidate.workspaceId,draftId:candidate.draftId};
       const existingResult=read(identity);
       if(!existingResult.ok)return existingResult;
@@ -85,10 +86,20 @@
       let history=Array.isArray(existing?.history)?clone(existing.history):[];
       if(checkpointReason){
         const document=preserveCurrent?candidate.document:existing?.document;
-        if(validDocument(document)&&!sameDocument(history.at(-1)?.document,document)){
-          history.push({savedAt:new Date().toISOString(),reason:checkpointReason,document:clone(document)});
+        const base=preserveCurrent?candidate:existing;
+        const baseVersion=base?.baseVersion??null,sessionId=base?.sessionId??null;
+        const last=history.at(-1);
+        if(validDocument(document)){
+          if(last?.baseVersion===baseVersion&&last.sessionId===sessionId&&sameDocument(last.document,document)){
+            if(preserveCurrent)last.retained=true;
+          }else{
+            history.push({savedAt:new Date().toISOString(),reason:checkpointReason,document:clone(document),
+              baseVersion,sessionId,retained:preserveCurrent});
+          }
         }
       }
+      if(advanceCheckpoint)history=history.map(advanceCheckpoint);
+      if(synchronized)history=history.filter(entry=>entry.retained);
       history=history.slice(-MAX_HISTORY);
       const record={
         schemaVersion:SCHEMA_VERSION,
@@ -104,7 +115,8 @@
         savedAt:new Date().toISOString(),
         meta:clone(candidate.meta||{}),
         document:clone(candidate.document),
-        history
+        history,
+        ...(synchronized?{synchronized:true}:{})
       };
       if(!validRecord(record))return {ok:false,kind:'invalid'};
       try{

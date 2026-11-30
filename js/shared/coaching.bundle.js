@@ -7370,8 +7370,7 @@ app.statsFormatSingle = function statsFormatSingle(r,type){
   return `${Number(r.numeric_value)}${suffix}`;
 };
 
-app.statsDirectFaultMetrics = function statsDirectFaultMetrics(rows,type){
-  if(type!=='success_attempts')return '';
+app.statsDirectFaultCounts = function statsDirectFaultCounts(rows){
   let total=null,rateFaults=0,rateAttempts=0;
   for(const row of rows){
     if(row.direct_faults==null)continue;
@@ -7382,9 +7381,30 @@ app.statsDirectFaultMetrics = function statsDirectFaultMetrics(rows,type){
       rateAttempts+=Number(row.attempts);
     }
   }
-  const rate=rateAttempts>0?`${(100*rateFaults/rateAttempts).toLocaleString('fr-FR',{maximumFractionDigits:1})} %`:'—';
+  return {total,rateFaults,rateAttempts,rate:rateAttempts>0?100*rateFaults/rateAttempts:null};
+};
+
+app.statsDirectFaultMetrics = function statsDirectFaultMetrics(rows,type){
+  if(type!=='success_attempts')return '';
+  const {total,rateFaults,rateAttempts,rate}=app.statsDirectFaultCounts(rows);
+  const display=rate===null?'—':`${rate.toLocaleString('fr-FR',{maximumFractionDigits:1})} %`;
+  const sample=`Échantillon : ${rateFaults} faute${rateFaults===1?'':'s'} / ${rateAttempts} tentative${rateAttempts===1?'':'s'}`;
   return app.statsMetric('Total de fautes directes',total??'—')+
-    app.statsMetric('Taux de fautes directes',rate,'Sur les tentatives avec fautes renseignées');
+    app.statsMetric('Taux de fautes directes',display,sample);
+};
+
+app.statsDirectFaultEvolution = function statsDirectFaultEvolution(rows,type,sessionIds=[]){
+  if(type!=='success_attempts')return '';
+  const sessions=new Map(Array.from(sessionIds,id=>[id,[]]));
+  for(const row of rows){
+    if(!sessions.has(row.session_id))sessions.set(row.session_id,[]);
+    sessions.get(row.session_id).push(row);
+  }
+  const points=Array.from(sessions,([id,results])=>({date:app.statsState.sessionMap[id]?.trained_on,results}))
+    .filter(point=>point.date).sort((a,b)=>a.date.localeCompare(b.date));
+  const chart=app.statsSparkline(points.map(point=>app.statsDirectFaultCounts(point.results).rate),
+    points.map(point=>app.formatDateShort(point.date)),'Évolution du taux de fautes directes');
+  return chart?`<h3 style="font-size:16px;margin:12px 0 6px">Évolution du taux de fautes directes</h3>${chart}`:'';
 };
 
 app.statsBestRow = function statsBestRow(rows,type){
@@ -7397,18 +7417,25 @@ app.statsBestRow = function statsBestRow(rows,type){
   },null);
 };
 
-app.statsSparkline = function statsSparkline(values,labels=[]){
-  const vals=values.map(Number).filter(Number.isFinite);
+app.statsSparkline = function statsSparkline(values,labels=[],title='Évolution des résultats'){
+  const data=values.map(value=>value==null?null:Number(value));
+  const vals=data.filter(Number.isFinite);
   if(vals.length<2)return '';
   const w=600,h=120,p=10,min=Math.min(...vals),max=Math.max(...vals),span=(max-min)||1;
-  const pts=vals.map((v,i)=>{
-    const x=p+(w-2*p)*(i/(vals.length-1));
-    const y=h-p-(h-2*p)*((v-min)/span);
-    return [x,y];
+  const segments=[[]],circles=[];
+  data.forEach((value,i)=>{
+    if(!Number.isFinite(value)){
+      if(segments.at(-1).length)segments.push([]);
+      return;
+    }
+    const x=p+(w-2*p)*(i/(data.length-1));
+    const y=h-p-(h-2*p)*((value-min)/span);
+    segments.at(-1).push(`${x},${y}`);
+    circles.push(`<circle cx="${x}" cy="${y}" r="4"><title>${app.statsEscape(labels[i]||'')} · ${Math.round(value*10)/10}</title></circle>`);
   });
-  const poly=pts.map(p=>p.join(',')).join(' ');
-  const circles=pts.map((p,i)=>`<circle cx="${p[0]}" cy="${p[1]}" r="4"><title>${app.statsEscape(labels[i]||'')} · ${Math.round(vals[i]*10)/10}</title></circle>`).join('');
-  return `<div class="statsChart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Évolution des résultats"><polyline points="${poly}"></polyline>${circles}</svg></div>`;
+  const lines=segments.filter(segment=>segment.length>1)
+    .map(segment=>`<polyline points="${segment.join(' ')}"></polyline>`).join('');
+  return `<div class="statsChart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${app.statsEscape(title)}">${lines}${circles.join('')}</svg></div>`;
 };
 
 app.aggregateLeaderboard = function aggregateLeaderboard({
@@ -8811,6 +8838,7 @@ app.renderStatsPlayer = function renderStatsPlayer(){
   const values=rows.map(r=>app.statsValueNumber(r,ex.measurement_type)).filter(v=>v!=null);
   const labels=rows.filter(r=>app.statsValueNumber(r,ex.measurement_type)!=null).map(r=>app.formatDateShort(app.statsState.sessionMap[r.session_id]?.trained_on||''));
   evo.innerHTML=values.length>1?`<h3 style="font-size:16px;margin:12px 0 6px">Évolution</h3>${app.statsSparkline(values,labels)}`:'';
+  evo.innerHTML+=app.statsDirectFaultEvolution(rows,ex.measurement_type);
 };
 
 app.renderStatsExercise = function renderStatsExercise(){
@@ -8847,6 +8875,7 @@ app.renderStatsExercise = function renderStatsExercise(){
   }).filter(x=>x.val!=null).sort((a,b)=>a.date.localeCompare(b.date));
   if(bySession.length>1)evo.innerHTML=`<h3 style="font-size:16px;margin:12px 0 6px">Évolution du groupe</h3>${app.statsSparkline(bySession.map(x=>x.val),bySession.map(x=>app.formatDateShort(x.date)))}`;
 
+  evo.innerHTML+=app.statsDirectFaultEvolution(rows,ex.measurement_type,sessionIds);
   app.renderStatsLeaderboard(rows,ex);
 };
 
