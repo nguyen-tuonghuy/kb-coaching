@@ -683,6 +683,33 @@ test('a synchronized checkpoint can restore faults using the result versions ack
   assert.equal(read().result_version,updatedVersion+1);
 });
 
+test('undoing a cleared plan after cloud autosave uses the acknowledged result versions',async t=>{
+  const ui={};t.after(()=>ui.page?.close());
+  const app=await open(ui,{existing:true});
+  const fault=()=>ui.page.$('.tr-direct-faults');
+  fault().value='0';
+  await app.saveTrainingSession();
+  const read=()=>ui.tablesRef.training_results.find(row=>row.player_id==='p1');
+  const initialVersion=read().result_version;
+  const initialBlocks=app.trainingState.planBlocks.length;
+  assert.ok(initialBlocks>0);
+  fault().value='1';
+  ui.page.w.confirm=()=>true;
+  ui.page.$('#clearTrainingPlan').click();
+  assert.equal(app.trainingState.planBlocks.length,0);
+  await runCloudAutosave(ui);
+  const updatedVersion=read().result_version;
+  assert.equal(updatedVersion,initialVersion+1);
+  ui.page.$('#undoTrainingAction').click();
+  assert.equal(app.trainingState.planBlocks.length,initialBlocks);
+  assert.equal(fault().value,'1');
+  await app.saveTrainingSession();
+  const request=rpcCalls(ui).at(-1).values;
+  assert.equal(request.p_force,false);
+  assert.equal(app.trainingCloudState.conflict,null,'undo must not trigger a 40001 result conflict');
+  assert.equal(request.p_results[0].expected_result_version,updatedVersion);
+});
+
 test('a newer cloud result blocks recovery or retry without discarding the draft or checkpoint',async t=>{
   const ui={};t.after(()=>ui.page?.close());
   const app=await open(ui,{existing:true});
@@ -720,6 +747,57 @@ test('a newer cloud result blocks recovery or retry without discarding the draft
   await app.restoreTrainingDraftRecord(pending,{acceptConflict:true});
   await app.saveTrainingSession();
   assert.equal(rpcCalls(ui).at(-1).values.p_expected_version,pending.baseVersion);
+  assert.equal(official.direct_faults,2);
+});
+
+test('a stale checkpoint can open as an independent copy and preserve pending edits to the original',async t=>{
+  const ui={};t.after(()=>ui.page?.close());
+  const app=await open(ui,{existing:true});
+  const fault=()=>ui.page.$('.tr-direct-faults');
+  fault().value='0';
+  await app.saveTrainingSession();
+  assert.equal(app.checkpointTrainingLocalDraft('Avant correction').ok,true);
+  fault().value='1';
+  await app.saveTrainingSession();
+  const original=app.trainingDraftIdentity();
+  const originalOccurrence=app.trainingState.sessionExercises[0].occurrenceId;
+  const session=ui.tablesRef.training_sessions.find(row=>row.id==='s1');
+  const official=ui.tablesRef.training_results.find(row=>row.session_id==='s1'&&row.player_id==='p1');
+  session.version+=1;
+  official.direct_faults=2;
+  official.result_version+=1;
+  const theme=ui.page.$('#trainingTheme');
+  theme.value='Modification locale de la séance originale';
+  theme.dispatchEvent(new ui.page.w.Event('input',{bubbles:true}));
+  assert.ok(app.trainingCloudState.timer);
+
+  const calls=rpcCalls(ui).length;
+  app.openTrainingLocalHistory();
+  const copy=ui.page.$('#trainingRecoveryBody [data-restore-copy]');
+  assert.ok(copy.classList.contains('hidden'));
+  ui.page.$('#trainingRecoveryBody [data-restore]').click();
+  await settle();
+  assert.match(ui.page.$('#trainingRecoveryStatus').textContent,/autre version cloud/);
+  assert.equal(fault().value,'1');
+  assert.equal(copy.classList.contains('hidden'),false);
+  copy.click();
+  await settle();
+  await runCloudAutosave(ui);
+  assert.equal(rpcCalls(ui).length,calls);
+  assert.equal(app.trainingState.currentSessionId,null);
+  assert.notEqual(app.trainingDraftIdentity().draftId,original.draftId);
+  assert.notEqual(app.trainingState.sessionExercises[0].occurrenceId,originalOccurrence);
+  assert.equal(Object.keys(app.trainingState.resultMeta).length,0);
+  assert.equal(fault().value,'0');
+  const pending=app.trainingLocalState.store.read(original).record;
+  assert.equal(pending.document.fields.theme,'Modification locale de la séance originale');
+  assert.ok(pending.history.some(entry=>entry.retained));
+  await app.saveTrainingSession();
+  const request=rpcCalls(ui).at(-1).values;
+  assert.equal(request.p_session_id,null);
+  assert.equal(request.p_force,false);
+  assert.equal(request.p_results[0].expected_result_id,null);
+  assert.equal(request.p_results[0].direct_faults,0);
   assert.equal(official.direct_faults,2);
 });
 
@@ -897,6 +975,34 @@ test('versioned storage bounds history and keeps incompatible data untouched',as
   assert.equal(ui.page.w.localStorage.getItem(incompatibleKey),incompatible);
 });
 
+test('archive retention bounds synchronized history while preserving pending drafts and other workspaces',async t=>{
+  const ui={};t.after(()=>ui.page?.close());const app=await open(ui);
+  const repository=app.createTrainingDraftStore(ui.page.w.localStorage);
+  const scope={userId:'u1',workspaceId:'w1'};
+  const other={...scope,workspaceId:'w2'};
+  const document=app.trainingEditorDocument();
+  const draft=(draftId,context=scope)=>({...context,draftId,document});
+  const archive={synchronized:true,preserveCurrent:true,checkpointReason:'Version conservée'};
+  assert.ok(repository.write(draft('pending')).ok);
+  assert.ok(repository.write(draft('other-workspace',other),archive).ok);
+  const legacy=draft('legacy');
+  const storedLegacy=repository.write(legacy).record;
+  ui.page.w.localStorage.setItem(repository.keyFor(legacy),JSON.stringify({...storedLegacy,synchronized:true}));
+  const resumed=draft('resumed');
+  assert.ok(repository.write(resumed,archive).ok);
+  assert.ok(repository.write({...resumed,document:{...document,fields:{...document.fields,theme:'En cours'}}}).ok);
+  for(let index=0;index<repository.maxArchives+5;index+=1){
+    assert.ok(repository.write(draft(`archive-${index}`),archive).ok);
+  }
+  const archives=repository.list({...scope,includeSynchronized:true}).records.filter(record=>record.synchronized);
+  assert.equal(archives.filter(record=>record.draftId!=='legacy').length,repository.maxArchives);
+  assert.ok(archives.some(record=>record.draftId===`archive-${repository.maxArchives+4}`));
+  assert.deepEqual(Array.from(repository.list(scope).records,record=>record.draftId).sort(),['pending','resumed']);
+  assert.equal(repository.read(resumed).record.document.fields.theme,'En cours');
+  assert.equal(repository.read(draft('other-workspace',other)).record.synchronized,true);
+  assert.equal(repository.read(legacy).record.synchronized,true);
+});
+
 test('a throwing storage adapter returns an error without deleting recoverable data',async t=>{
   const ui={};t.after(()=>ui.page?.close());const app=await open(ui);
   const backing=new Map();
@@ -1045,6 +1151,19 @@ test('two distinct drafts for the same session are distinguished from the same-d
   app.openTrainingConflictResolution();
   assert.match(ui.page.$('#trainingRecoveryBody').textContent,/même séance|brouillon distinct/i);
   assert.equal(ui.page.$('#trainingRecoveryPopup').classList.contains('hidden'),false);
+});
+
+test('a synchronized archive still notifies other tabs through the storage event fallback',async t=>{
+  const ui={};t.after(()=>ui.page?.close());const app=await open(ui,{existing:true});
+  const local=app.trainingLocalState;
+  const identity=app.trainingDraftIdentity();
+  const document=app.trainingEditorDocument();
+  const result=local.store.write({...identity,sessionId:'s1',ownerTabId:'other-tab',document},{synchronized:true});
+  assert.ok(result.ok);
+  const {key,raw}=local.store.read(identity);
+  assert.ok(key.startsWith(local.store.archivePrefix));
+  ui.page.w.dispatchEvent(new ui.page.w.StorageEvent('storage',{key,newValue:raw}));
+  assert.equal(local.conflict.kind,'sameDraft');
 });
 
 // --- Correctif: les brouillons locaux restent visibles sans dépendre du réseau ---

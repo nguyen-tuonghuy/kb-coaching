@@ -697,7 +697,10 @@ app.abandonTrainingLocalDraft = function abandonTrainingLocalDraft(){
 };
 
 app.showTrainingUndo = function showTrainingUndo(message,undo){
-  app.trainingLocalState.undo=undo;
+  const local=app.trainingLocalState;
+  local.undo=undo.type==='document'
+    ?{...undo,sessionId:app.trainingState.currentSessionId||null,baseVersion:local.baseVersion}
+    :undo;
   app.$('#trainingUndoMessage').textContent=message;
   app.$('#undoTrainingAction').classList.remove('hidden');
   app.$('#trainingUndoNotice').classList.remove('hidden');
@@ -705,8 +708,19 @@ app.showTrainingUndo = function showTrainingUndo(message,undo){
 
 app.undoTrainingAction = function undoTrainingAction(){
   if(!app.trainingLeaseCanMutate())return;
-  const undo=app.trainingLocalState.undo;if(!undo)return;
-  app.trainingLocalState.undo=null;app.$('#trainingUndoNotice').classList.add('hidden');
+  const local=app.trainingLocalState;
+  const undo=local.undo;if(!undo)return;
+  if(undo.type==='document'){
+    if(app.trainingSaveInFlight){
+      app.$('#trainingUndoMessage').textContent='Attends la fin de l’enregistrement avant d’annuler.';
+      return;
+    }
+    if(app.trainingCloudState.conflict||undo.sessionId!==(app.trainingState.currentSessionId||null)||undo.baseVersion!==local.baseVersion){
+      app.$('#trainingUndoMessage').textContent='Cette annulation repose sur une autre version cloud. Consulte les versions locales.';
+      return;
+    }
+  }
+  local.undo=null;app.$('#trainingUndoNotice').classList.add('hidden');
   if(undo.type==='block'){
     app.trainingState.planBlocks.splice(Math.min(undo.index,app.trainingState.planBlocks.length),0,undo.block);
     app.recalculateTrainingPlanTimes();app.syncPlanStatExercises();app.renderTrainingPlan();app.renderTrainingExerciseCards();
@@ -1013,7 +1027,25 @@ app.renderTrainingDraftRecoveryList = function renderTrainingDraftRecoveryList(r
   records.forEach(record=>{
     const item=document.createElement('div');item.className='trainingRecoveryItem';
     const saved=record.savedAt?new Date(record.savedAt).toLocaleString('fr-FR'):'date inconnue';
-    item.innerHTML=`<div class="trainingRecoveryItemHead"><div><strong>${app.escapeHtml(record.meta?.theme||'Séance sans thème')}</strong><div class="small">${app.escapeHtml(record.meta?.groupName||'Groupe non indiqué')}${record.meta?.date?' · '+app.escapeHtml(record.meta.date):''}</div><div class="small">Sauvegardé le ${app.escapeHtml(saved)} · ${record.meta?.blockCount||0} bloc${record.meta?.blockCount===1?'':'s'}</div></div></div><div class="trainingRecoveryItemActions"><button class="primary" type="button" data-restore>${history?'Restaurer cette version':'Restaurer le brouillon'}</button>${history?'':'<button class="ghost dangerAction" type="button" data-delete>Supprimer ce brouillon</button>'}</div>`;
+    item.innerHTML=`<div class="trainingRecoveryItemHead"><div><strong>${app.escapeHtml(record.meta?.theme||'Séance sans thème')}</strong><div class="small">${app.escapeHtml(record.meta?.groupName||'Groupe non indiqué')}${record.meta?.date?' · '+app.escapeHtml(record.meta.date):''}</div><div class="small">Sauvegardé le ${app.escapeHtml(saved)} · ${record.meta?.blockCount||0} bloc${record.meta?.blockCount===1?'':'s'}</div></div></div><div class="trainingRecoveryItemActions"><button class="primary" type="button" data-restore>${history?'Restaurer cette version':'Restaurer le brouillon'}</button>${history?'<button class="ghost hidden" type="button" data-restore-copy>Restaurer comme copie</button>':'<button class="ghost dangerAction" type="button" data-delete>Supprimer ce brouillon</button>'}</div>`;
+    const status=app.$('#trainingRecoveryStatus');
+    const copyButton=item.querySelector('[data-restore-copy]');
+    if(copyButton)copyButton.onclick=async()=>{
+      if(app.trainingSaveInFlight||app.trainingState.playerCollectionBusy){
+        status.textContent='Attends la fin de l’enregistrement avant de créer une copie.';
+        return;
+      }
+      if(app.trainingSessionIsDirty()&&!app.persistTrainingLocalDraft({scheduleCloud:false}).ok){
+        status.textContent='La version actuelle n’a pas pu être conservée sur cet appareil.';
+        return;
+      }
+      app.stopTrainingCloudTimers();
+      copyButton.disabled=true;
+      try{
+        await app.restoreTrainingDraftRecord({...record,draftId:app.newUuid(),revision:0,
+          sourceSessionId:record.sourceSessionId||app.trainingState.currentSessionId},{acceptConflict:true,asCopy:true});
+      }catch(error){app.openTrainingRecoveryDialog('Restauration impossible',error.message)}
+    };
     item.querySelector('[data-restore]').onclick=async()=>{
       if(history){
         if(!app.trainingLeaseCanMutate())return;
@@ -1025,10 +1057,15 @@ app.renderTrainingDraftRecoveryList = function renderTrainingDraftRecoveryList(r
         }
         if(loadToken!==app.trainingState.editorLoadToken||!app.trainingLeaseCanMutate()
           ||!item.isConnected||app.$('#trainingRecoveryPopup').classList.contains('hidden'))return;
-        if(app.trainingSaveInFlight||app.trainingCloudState.conflict
-          ||record.sessionId!==app.trainingState.currentSessionId||record.baseVersion!==app.trainingLocalState.baseVersion
+        if(app.trainingSaveInFlight){
+          status.textContent='Attends la fin de l’enregistrement avant de restaurer une version.';
+          return;
+        }
+        if(app.trainingCloudState.conflict||record.sessionId!==app.trainingState.currentSessionId
+          ||record.baseVersion!==app.trainingLocalState.baseVersion
           ||record.baseVersion!==cloudVersion){
-          app.$('#trainingRecoveryStatus').textContent='Cette version locale repose sur une autre version cloud. Elle est conservée sur cet appareil.';
+          status.textContent='Cette version locale repose sur une autre version cloud. Tu peux la restaurer dans une nouvelle séance indépendante.';
+          copyButton.classList.remove('hidden');
           return;
         }
         if(!app.checkpointTrainingLocalDraft('Avant restauration d’une version').ok)return;
@@ -1258,7 +1295,7 @@ app.initTrainingLocalDrafts = function initTrainingLocalDrafts(){
     };
   }
   window.addEventListener('storage',event=>{
-    if(!event.key?.startsWith(local.store.prefix)||!event.newValue)return;
+    if(!event.newValue||(!event.key?.startsWith(local.store.prefix)&&!event.key?.startsWith(local.store.archivePrefix)))return;
     try{
       const record=JSON.parse(event.newValue);
       const sameAccount=record.userId===app.currentUser?.id&&record.workspaceId===app.state.workspaceId;
@@ -3212,6 +3249,8 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     app.trainingSessionBaseline=saveSnapshot;
     const advanceCheckpoint=!saveArgs.p_force&&!transferring
       ?entry=>app.advanceTrainingCheckpoint(entry,saveArgs,result,changes):null;
+    const local=app.trainingLocalState;
+    if(advanceCheckpoint&&local.undo?.type==='document')local.undo=advanceCheckpoint(local.undo);
     const currentSnapshot=app.trainingSessionSnapshot();
     if(currentSnapshot===saveSnapshot&&!app.trainingResultsChangedDuringSave(saveDocument)){
       const settled=app.settleTrainingLocalDraft(advanceCheckpoint);
