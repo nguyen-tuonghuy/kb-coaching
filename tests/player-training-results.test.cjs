@@ -74,7 +74,8 @@ test('coach input is saved before locking; failed saves and unrelated edits stay
       }
       assert.equal(name,'get_training_player_collection_details');
       return {data:[{...open,collection_state:'locked',resolution_state:'pending',result_id:'r1',result_version:1,
-        coach_successes:4,coach_attempts:10,coach_note:'coach',player_successes:7,player_attempts:10},
+        coach_successes:4,coach_attempts:10,coach_direct_faults:0,coach_note:'coach',
+        player_successes:4,player_attempts:10,player_direct_faults:2},
         {...open,occurrence_id:'o2',result_id:'r2',result_version:2,coach_successes:2}]};
     }}
   };
@@ -101,7 +102,8 @@ test('coach input is saved before locking; failed saves and unrelated edits stay
   assert.deepEqual(calls.slice(2),['save','retrieve_training_player_results','get_training_player_collection_details','draft']);
   assert.equal(app.trainingState.resultDraft.other__p1.successes,'8');
   assert.equal(app.trainingState.resultMeta.other__p1,undefined);
-  assert.match(app.trainingPlayerCollectionHtml(coach),/Joueur <strong>7\/10<\/strong>[\s\S]*Coach <strong>4\/10<\/strong>/);
+  assert.match(app.trainingPlayerCollectionHtml(coach),/Joueur <strong>4\/10 · Fautes directes 2<\/strong>[\s\S]*Coach <strong>4\/10 · Fautes directes 0<\/strong>/);
+  assert.equal(app.trainingState.resultDraft.coach__p1.directFaults,'0');
   assert.match(app.trainingPlayerCollectionHtml(coach),/1 écart à traiter/);
 });
 

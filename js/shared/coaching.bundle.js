@@ -1266,7 +1266,18 @@
     const h=[];for(let i=0;i<16;i++)h.push((b[i]+256).toString(16).slice(1));
     return `${h.slice(0,4).join('')}-${h.slice(4,6).join('')}-${h.slice(6,8).join('')}-${h.slice(8,10).join('')}-${h.slice(10,16).join('')}`;
   }
-  kc.utils=Object.freeze({escapeHtml,escapeAttr:escapeHtml,matchYoutubeId,parseMatchVideoTime,formatMatchVideoTime,newUuid});
+  function trainingCountsError(successes,attempts,directFaults){
+    const values=[successes,attempts,directFaults].map(value=>value==null||value===''?null:Number(value));
+    if(values.some(value=>value!==null&&(!Number.isInteger(value)||value<0||value>2147483647))){
+      return 'Saisis des nombres entiers positifs ou nuls.';
+    }
+    const [successCount,attemptCount,faultCount]=values;
+    if(faultCount!==null&&attemptCount!==null&&(successCount??0)+faultCount>attemptCount){
+      return 'Les réussites et les fautes directes ne peuvent pas dépasser les tentatives.';
+    }
+    return '';
+  }
+  kc.utils=Object.freeze({escapeHtml,escapeAttr:escapeHtml,matchYoutubeId,parseMatchVideoTime,formatMatchVideoTime,newUuid,trainingCountsError});
 })();
 /* END js/shared/utils.js */
 
@@ -1355,7 +1366,7 @@
         db.from('training_session_exercises')
           .select('session_id,occurrence_id,exercise_id,focus,position,exercise:exercises!training_session_exercises_exercise_id_fkey(id,name,category,category_id,copied_from_exercise_id,measurement_type)')
           .in('session_id',sessionIds),
-        db.from('training_results').select('id,session_id,occurrence_id,exercise_id,player_id,successes,attempts,numeric_value,note,created_at').in('session_id',sessionIds)
+        db.from('training_results').select('id,session_id,occurrence_id,exercise_id,player_id,successes,attempts,direct_faults,numeric_value,note,created_at').in('session_id',sessionIds)
       ]);
       for(const response of responses)if(response.error)throw response.error;
       return {attendance:responses[0].data||[],sessionExercises:responses[1].data||[],results:responses[2].data||[]};
@@ -2758,7 +2769,11 @@ app.playerTrainingMeasurementLabel = function playerTrainingMeasurementLabel(typ
 
 app.playerTrainingResultFieldsHtml = function playerTrainingResultFieldsHtml(task,readOnly){
   const disabled=readOnly?' disabled':'';
-  if(task.measurement_type==='success_attempts')return `<div class="miniGrid"><div class="field"><label>Réussites</label><input data-player-result-successes type="number" min="0" inputmode="numeric" value="${app.escapeAttr(task.successes??'')}"${disabled}></div><div class="field"><label>Tentatives</label><input data-player-result-attempts type="number" min="0" inputmode="numeric" value="${app.escapeAttr(task.attempts??'')}"${disabled}></div></div>`;
+  if(task.measurement_type==='success_attempts')return `<div class="miniGrid trainingCountGrid">
+    <label class="field">Réussites<input data-player-result-successes type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(task.successes??'')}"${disabled}></label>
+    <label class="field">Tentatives<input data-player-result-attempts type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(task.attempts??'')}"${disabled}></label>
+    <label class="field">Fautes directes<input data-player-result-direct-faults type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(task.direct_faults??'')}"${disabled}></label>
+  </div>`;
   const max=task.measurement_type==='rating_5'?' max="5"':task.measurement_type==='rating_10'?' max="10"':'';
   return `<div class="field"><label>${app.escapeHtml(app.playerTrainingMeasurementLabel(task.measurement_type))}</label><input data-player-result-value type="number" min="0" step="any" inputmode="decimal" value="${app.escapeAttr(task.numeric_value??'')}"${max}${disabled}></div>`;
 };
@@ -2808,15 +2823,21 @@ app.submitPlayerTrainingResult = async function submitPlayerTrainingResult(occur
   if(!task||task.collection_state!=='open')return;
   const successes=form.querySelector('[data-player-result-successes]')?.value??'';
   const attempts=form.querySelector('[data-player-result-attempts]')?.value??'';
+  const directFaults=form.querySelector('[data-player-result-direct-faults]')?.value??'';
   const value=form.querySelector('[data-player-result-value]')?.value??'';
-  if(task.measurement_type==='success_attempts'&&successes===''&&attempts===''){status.textContent='Saisis au moins une valeur.';return}
-  if(task.measurement_type!=='success_attempts'&&value===''){status.textContent='Saisis une valeur.';return}
+  const counts=task.measurement_type==='success_attempts';
+  if(counts){
+    const issue=window.KinballCoach.utils.trainingCountsError(successes,attempts,directFaults);
+    if(issue){status.textContent=issue;return}
+    if(successes===''&&attempts===''&&directFaults===''){status.textContent='Saisis au moins une valeur.';return}
+  }else if(value===''){status.textContent='Saisis une valeur.';return}
   app.playerPortalState.trainingResultBusy=true;if(button)button.disabled=true;status.textContent='Enregistrement…';
   try{
-    const {data,error}=await app.db.rpc('submit_my_training_result',{
+    const {data,error}=await app.db.rpc(counts?'submit_my_training_result_with_direct_faults':'submit_my_training_result',{
       p_occurrence_id:occurrenceId,p_successes:successes===''?null:Number(successes),p_attempts:attempts===''?null:Number(attempts),
       p_numeric_value:value===''?null:Number(value),p_note:form.querySelector('[data-player-result-note]')?.value||null,p_client_request_id:app.newUuid(),
-      p_expected_version:task.declaration_version??null
+      p_expected_version:task.declaration_version??null,
+      ...(counts?{p_direct_faults:directFaults===''?null:Number(directFaults)}:{})
     });
     if(error)throw error;
     if(data?.status==='conflict'){
@@ -7341,12 +7362,29 @@ app.statsFormatAggregate = function statsFormatAggregate(rows,type){
 app.statsFormatSingle = function statsFormatSingle(r,type){
   if(!r)return '—';
   if(type==='success_attempts'){
-    if(r.attempts>0&&r.successes!=null)return `${r.successes}/${r.attempts} · ${Math.round(100*r.successes/r.attempts)} %`;
-    return '—';
+    const success=r.attempts>0&&r.successes!=null?`${r.successes}/${r.attempts} · ${Math.round(100*r.successes/r.attempts)} %`:'—';
+    return `${success} · Fautes directes ${r.direct_faults??'—'}`;
   }
   if(r.numeric_value==null)return '—';
   const suffix=type==='time_seconds'?' s':type==='rating_5'?' /5':type==='rating_10'?' /10':'';
   return `${Number(r.numeric_value)}${suffix}`;
+};
+
+app.statsDirectFaultMetrics = function statsDirectFaultMetrics(rows,type){
+  if(type!=='success_attempts')return '';
+  let total=null,rateFaults=0,rateAttempts=0;
+  for(const row of rows){
+    if(row.direct_faults==null)continue;
+    const faults=Number(row.direct_faults);
+    total=(total??0)+faults;
+    if(Number(row.attempts)>0){
+      rateFaults+=faults;
+      rateAttempts+=Number(row.attempts);
+    }
+  }
+  const rate=rateAttempts>0?`${(100*rateFaults/rateAttempts).toLocaleString('fr-FR',{maximumFractionDigits:1})} %`:'—';
+  return app.statsMetric('Total de fautes directes',total??'—')+
+    app.statsMetric('Taux de fautes directes',rate,'Sur les tentatives avec fautes renseignées');
 };
 
 app.statsBestRow = function statsBestRow(rows,type){
@@ -8769,7 +8807,7 @@ app.renderStatsPlayer = function renderStatsPlayer(){
     .sort((a,b)=>(app.statsState.sessionMap[a.session_id]?.trained_on||'').localeCompare(app.statsState.sessionMap[b.session_id]?.trained_on||''));
   if(!rows.length){sum.innerHTML='<div class="statsEmpty">Aucun résultat sur cet exercice.</div>';return}
   const last=rows.at(-1),best=app.statsBestRow(rows,ex.measurement_type),recent=rows.slice(-3);
-  sum.innerHTML=`<div class="statsMetrics">${app.statsMetric('Dernier',app.statsFormatSingle(last,ex.measurement_type))}${app.statsMetric('Moyenne récente',app.statsFormatAggregate(recent,ex.measurement_type),'3 derniers résultats')}${app.statsMetric('Meilleur',app.statsFormatSingle(best,ex.measurement_type))}</div>`;
+  sum.innerHTML=`<div class="statsMetrics">${app.statsMetric('Dernier',app.statsFormatSingle(last,ex.measurement_type))}${app.statsMetric('Moyenne récente',app.statsFormatAggregate(recent,ex.measurement_type),'3 derniers résultats')}${app.statsMetric('Meilleur',app.statsFormatSingle(best,ex.measurement_type))}${app.statsDirectFaultMetrics(rows,ex.measurement_type)}</div>`;
   const values=rows.map(r=>app.statsValueNumber(r,ex.measurement_type)).filter(v=>v!=null);
   const labels=rows.filter(r=>app.statsValueNumber(r,ex.measurement_type)!=null).map(r=>app.formatDateShort(app.statsState.sessionMap[r.session_id]?.trained_on||''));
   evo.innerHTML=values.length>1?`<h3 style="font-size:16px;margin:12px 0 6px">Évolution</h3>${app.statsSparkline(values,labels)}`:'';
@@ -8792,7 +8830,8 @@ app.renderStatsExercise = function renderStatsExercise(){
   metrics.innerHTML=app.statsMetric('Utilisé',`${sessionIds.size} séance${sessionIds.size>1?'s':''}`)+
     app.statsMetric('Joueurs évalués',evaluated||'—')+
     app.statsMetric('Moyenne groupe',app.statsFormatAggregate(rows,ex.measurement_type))+
-    app.statsMetric('Meilleur résultat',app.statsFormatSingle(best,ex.measurement_type));
+    app.statsMetric('Meilleur résultat',app.statsFormatSingle(best,ex.measurement_type))+
+    app.statsDirectFaultMetrics(rows,ex.measurement_type);
 
   const bySession=[...sessionIds].map(sid=>{
     const rr=rows.filter(r=>r.session_id===sid);

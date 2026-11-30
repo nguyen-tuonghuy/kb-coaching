@@ -106,7 +106,11 @@ app.playerTrainingMeasurementLabel = function playerTrainingMeasurementLabel(typ
 
 app.playerTrainingResultFieldsHtml = function playerTrainingResultFieldsHtml(task,readOnly){
   const disabled=readOnly?' disabled':'';
-  if(task.measurement_type==='success_attempts')return `<div class="miniGrid"><div class="field"><label>Réussites</label><input data-player-result-successes type="number" min="0" inputmode="numeric" value="${app.escapeAttr(task.successes??'')}"${disabled}></div><div class="field"><label>Tentatives</label><input data-player-result-attempts type="number" min="0" inputmode="numeric" value="${app.escapeAttr(task.attempts??'')}"${disabled}></div></div>`;
+  if(task.measurement_type==='success_attempts')return `<div class="miniGrid trainingCountGrid">
+    <label class="field">Réussites<input data-player-result-successes type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(task.successes??'')}"${disabled}></label>
+    <label class="field">Tentatives<input data-player-result-attempts type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(task.attempts??'')}"${disabled}></label>
+    <label class="field">Fautes directes<input data-player-result-direct-faults type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(task.direct_faults??'')}"${disabled}></label>
+  </div>`;
   const max=task.measurement_type==='rating_5'?' max="5"':task.measurement_type==='rating_10'?' max="10"':'';
   return `<div class="field"><label>${app.escapeHtml(app.playerTrainingMeasurementLabel(task.measurement_type))}</label><input data-player-result-value type="number" min="0" step="any" inputmode="decimal" value="${app.escapeAttr(task.numeric_value??'')}"${max}${disabled}></div>`;
 };
@@ -156,15 +160,21 @@ app.submitPlayerTrainingResult = async function submitPlayerTrainingResult(occur
   if(!task||task.collection_state!=='open')return;
   const successes=form.querySelector('[data-player-result-successes]')?.value??'';
   const attempts=form.querySelector('[data-player-result-attempts]')?.value??'';
+  const directFaults=form.querySelector('[data-player-result-direct-faults]')?.value??'';
   const value=form.querySelector('[data-player-result-value]')?.value??'';
-  if(task.measurement_type==='success_attempts'&&successes===''&&attempts===''){status.textContent='Saisis au moins une valeur.';return}
-  if(task.measurement_type!=='success_attempts'&&value===''){status.textContent='Saisis une valeur.';return}
+  const counts=task.measurement_type==='success_attempts';
+  if(counts){
+    const issue=window.KinballCoach.utils.trainingCountsError(successes,attempts,directFaults);
+    if(issue){status.textContent=issue;return}
+    if(successes===''&&attempts===''&&directFaults===''){status.textContent='Saisis au moins une valeur.';return}
+  }else if(value===''){status.textContent='Saisis une valeur.';return}
   app.playerPortalState.trainingResultBusy=true;if(button)button.disabled=true;status.textContent='Enregistrement…';
   try{
-    const {data,error}=await app.db.rpc('submit_my_training_result',{
+    const {data,error}=await app.db.rpc(counts?'submit_my_training_result_with_direct_faults':'submit_my_training_result',{
       p_occurrence_id:occurrenceId,p_successes:successes===''?null:Number(successes),p_attempts:attempts===''?null:Number(attempts),
       p_numeric_value:value===''?null:Number(value),p_note:form.querySelector('[data-player-result-note]')?.value||null,p_client_request_id:app.newUuid(),
-      p_expected_version:task.declaration_version??null
+      p_expected_version:task.declaration_version??null,
+      ...(counts?{p_direct_faults:directFaults===''?null:Number(directFaults)}:{})
     });
     if(error)throw error;
     if(data?.status==='conflict'){

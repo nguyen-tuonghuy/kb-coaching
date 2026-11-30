@@ -18,6 +18,24 @@ function loadStatistics(){
   return app;
 }
 
+test('direct-fault totals and rates retain zero and exclude unknown or unusable denominators',()=>{
+  const app=loadStatistics();
+  app.statsMetric=(label,value)=>`${label}=${value}\n`;
+  const values=[
+    {direct_faults:null,attempts:80,successes:20},
+    {direct_faults:0,attempts:2,successes:1},
+    {direct_faults:2,attempts:8,successes:4},
+    {direct_faults:3,attempts:0},
+    {direct_faults:1,attempts:null}
+  ];
+  assert.match(app.statsDirectFaultMetrics(values,'success_attempts'),/Total de fautes directes=6\nTaux de fautes directes=20 %/);
+  assert.match(app.statsDirectFaultMetrics(values.slice(0,1),'success_attempts'),/Total de fautes directes=—\nTaux de fautes directes=—/);
+  assert.match(app.statsDirectFaultMetrics(values.slice(1,2),'success_attempts'),/Total de fautes directes=0\nTaux de fautes directes=0 %/);
+  assert.equal(app.statsDirectFaultMetrics(values,'count'),'');
+  assert.equal(app.statsFormatAggregate(values,'success_attempts'),'28 % · 25/90');
+  assert.match(app.statsFormatSingle(values[1],'success_attempts'),/50 % · Fautes directes 0/);
+});
+
 test('the player dataset is authorized by the server and uses persistent aliases',()=>{
   assert.match(migration,/create table private\.training_stats_player_aliases/);
   assert.match(migration,/primary key \(group_id, player_id\)/);

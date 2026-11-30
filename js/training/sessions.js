@@ -263,6 +263,7 @@ const exercises=[...app.trainingState.sessionExercises]
         playerId,
         successes:String(draft.successes??''),
         attempts:String(draft.attempts??''),
+        ...(ex.measurement_type==='success_attempts'?{directFaults:String(draft.directFaults??'')}:{}),
         value:String(draft.value??''),
         note:String(draft.note??'')
       });
@@ -526,7 +527,8 @@ app.trainingEditorDocument = function trainingEditorDocument({capture=true}={}){
       ...(!app.trainingState.currentSessionId&&input.dataset.attendanceDefault===String(input.checked)?{usesDefault:true}:{}),
       ...(!app.trainingState.attendanceStartedAt&&input.dataset.coachChoice?{coachChoice:true}:{})
     })),
-    resultDraft:JSON.parse(JSON.stringify(app.trainingState.resultDraft||{}))
+    resultDraft:JSON.parse(JSON.stringify(app.trainingState.resultDraft||{})),
+    ...(app.trainingState.currentSessionId?{resultMeta:JSON.parse(JSON.stringify(app.trainingState.resultMeta||{}))}:{})
   };
 };
 
@@ -760,12 +762,13 @@ app.scheduleTrainingCloudSave=function scheduleTrainingCloudSave({delay=null}={}
 
 // Mêmes contrôles métier que la sauvegarde manuelle, évalués sans message d'erreur :
 // une séance incomplète reste « À compléter » et n'ouvre jamais de dialogue.
-app.trainingSessionIsSavable=function trainingSessionIsSavable(){
+app.trainingSessionIsSavable=function trainingSessionIsSavable({report=false}={}){
   const document=app.trainingEditorDocument();
-  if(!document.fields.groupId)return false;
-  if(!app.groupState.groups.some(group=>group.id===document.fields.groupId))return false;
-  if(document.sessionExercises.some(ex=>app.isDualExercise(ex)&&!ex.focus))return false;
-  return true;
+  const ready=!!document.fields.groupId&&app.groupState.groups.some(group=>group.id===document.fields.groupId)
+    &&!document.sessionExercises.some(ex=>app.isDualExercise(ex)&&!ex.focus);
+  const issue=ready?app.trainingResultCountIssue(document):null;
+  if(report&&(!ready||issue))app.setTrainingCloudStatus('incomplete',{text:issue});
+  return ready&&!issue;
 };
 
 app.runTrainingCloudAutosave=async function runTrainingCloudAutosave(){
@@ -783,7 +786,7 @@ app.runTrainingCloudAutosave=async function runTrainingCloudAutosave(){
     app.setTrainingCloudStatus(app.trainingState.currentSessionId?'saved':'idle');
     return;
   }
-  if(!app.trainingSessionIsSavable()){app.setTrainingCloudStatus('incomplete');return}
+  if(!app.trainingSessionIsSavable({report:true}))return;
   await app.saveTrainingSession({autosave:true});
 };
 
@@ -855,7 +858,7 @@ app.initTrainingCloudAutosave=function initTrainingCloudAutosave(){
   });
 };
 
-app.applyTrainingEditorDocument = async function applyTrainingEditorDocument(document,{loadPlayers=true}={}){
+app.applyTrainingEditorDocument = async function applyTrainingEditorDocument(document,{loadPlayers=true,reuseResultMeta=false}={}){
   if(!app.trainingLocalState.store.validDocument(document))throw new Error('Ce brouillon local est incompatible.');
   const fields=document.fields;
   const state=app.trainingState;
@@ -872,11 +875,31 @@ app.applyTrainingEditorDocument = async function applyTrainingEditorDocument(doc
   app.$('#trainingNotes').value=fields.notes||'';app.$('#trainingPlanStart').value=fields.planStart||'13:30';
   if(loadPlayers)await app.fetchTrainingPlayers(fields.groupId||null);
   app.trainingState.planBlocks=app.hydrateTrainingPlanBlocks(JSON.parse(JSON.stringify(document.planBlocks)));
+  const previousKeys=new Map(state.sessionExercises.map(ex=>[ex.occurrenceId,ex.localKey]));
+  const previousResults=state.resultDraft;
+  const previousMeta=state.resultMeta;
   app.trainingState.sessionExercises=JSON.parse(JSON.stringify(document.sessionExercises)).map(exercise=>({...exercise,
     occurrenceId:app.isTrainingOccurrenceId(exercise.occurrenceId)?exercise.occurrenceId:app.newUuid()}));
   app.trainingState.resultDraft=JSON.parse(JSON.stringify(document.resultDraft));
-  // Un brouillon local ne porte pas les versions cloud des resultats verrouilles.
-  app.trainingState.resultMeta={};
+  // Replay the original result versions for a linked draft. A copied draft
+  // never carries cloud row identities into the new session.
+  app.trainingState.resultMeta=state.currentSessionId?JSON.parse(JSON.stringify(document.resultMeta||{})):{};
+  if(state.currentSessionId){
+    for(const exercise of state.sessionExercises){
+      const previousKey=previousKeys.get(exercise.occurrenceId);
+      if(!previousKey)continue;
+      for(const {playerId} of document.attendance){
+        const key=app.trainingDraftKey(exercise.localKey,playerId);
+        const before=app.trainingDraftKey(previousKey,playerId);
+        const draft=state.resultDraft[key];
+        const directFaults=previousResults[before]?.directFaults;
+        if(directFaults!==undefined&&(!draft||!Object.hasOwn(draft,'directFaults'))){
+          state.resultDraft[key]={...(draft||{successes:'',attempts:'',value:'',note:''}),directFaults};
+        }
+        if(reuseResultMeta&&!document.resultMeta&&previousMeta[before])state.resultMeta[key]=previousMeta[before];
+      }
+    }
+  }
   const attendance=new Map(document.attendance.map(item=>[String(item.playerId),item]));
   app.$$('#trainingAttendance input').forEach(input=>{
     const item=attendance.get(String(input.value));
@@ -960,7 +983,9 @@ app.restoreTrainingDraftRecord = async function restoreTrainingDraftRecord(recor
   const restoredDocument=asCopy
     ?app.rekeyTrainingEditorDocument(record.document,record.sessionId||record.sourceSessionId||null)
     :record.document;
-  await app.applyTrainingEditorDocument(restoredDocument);
+  await app.applyTrainingEditorDocument(restoredDocument,{
+    reuseResultMeta:!asCopy&&record.baseVersion!=null&&record.baseVersion===source?.version
+  });
   app.scheduleTrainingLocalDraft();
   app.refreshTrainingLocalHome();
 };
@@ -1859,9 +1884,12 @@ app.captureTrainingResultDraft = function captureTrainingResultDraft(){
     const exKey=row.dataset.exercise,playerId=row.dataset.player;
     if(!exKey||!playerId)return;
     const key=app.trainingDraftKey(exKey,playerId);
+    const faults=row.querySelector('.tr-direct-faults');
+    const previous=app.trainingState.resultDraft[key];
     app.trainingState.resultDraft[key]={
       successes:row.querySelector('.tr-success')?.value ?? '',
       attempts:row.querySelector('.tr-attempts')?.value ?? '',
+      ...(faults&&(faults.value!==''||Object.hasOwn(previous||{},'directFaults'))?{directFaults:faults.value}:{}),
       value:row.querySelector('.tr-value')?.value ?? '',
       note:row.querySelector('.tr-note')?.value ?? ''
     };
@@ -1872,10 +1900,32 @@ app.getTrainingDraft = function getTrainingDraft(exKey,playerId){
   return app.trainingState.resultDraft[app.trainingDraftKey(exKey,playerId)]||{successes:'',attempts:'',value:'',note:''};
 };
 
+app.trainingResultCountIssue = function trainingResultCountIssue(document){
+  if(app.$$('.trainingCountGrid input').some(input=>input.validity.badInput)){
+    return 'Termine la saisie des compteurs avant d’enregistrer.';
+  }
+  const validate=window.KinballCoach.utils.trainingCountsError;
+  for(const ex of document.sessionExercises){
+    if(ex.measurement_type!=='success_attempts')continue;
+    if(!validate)return 'Actualise la page pour valider les compteurs.';
+    for(const {playerId,present} of document.attendance){
+      const result=document.resultDraft[app.trainingDraftKey(ex.localKey,playerId)];
+      if(!present||!result)continue;
+      const issue=validate(result.successes,result.attempts,result.directFaults);
+      if(issue)return `${ex.name} · ${issue}`;
+    }
+  }
+  return '';
+};
+
 app.resultInputsHtml = function resultInputsHtml(ex,p){
   const key=app.escapeAttr(`${ex.localKey}__${p.id}`);
   const d=app.getTrainingDraft(ex.localKey,p.id);
-  if(ex.measurement_type==='success_attempts') return `<div class="miniGrid"><div><label>Réussites</label><input class="tr-success" data-key="${key}" type="number" min="0" inputmode="numeric" value="${app.escapeAttr(d.successes)}"></div><div><label>Tentatives</label><input class="tr-attempts" data-key="${key}" type="number" min="0" inputmode="numeric" value="${app.escapeAttr(d.attempts)}"></div></div>`;
+  if(ex.measurement_type==='success_attempts') return `<div class="miniGrid trainingCountGrid">
+    <label class="field">Réussites<input class="tr-success" data-key="${key}" type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(d.successes)}"></label>
+    <label class="field">Tentatives<input class="tr-attempts" data-key="${key}" type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(d.attempts)}"></label>
+    <label class="field">Fautes directes<input class="tr-direct-faults" data-key="${key}" type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(d.directFaults??'')}"></label>
+  </div>`;
   let max=''; if(ex.measurement_type==='rating_5')max=' max="5"';if(ex.measurement_type==='rating_10')max=' max="10"';
   return `<label>${app.escapeHtml(app.measurementLabel(ex.measurement_type))}</label><input class="tr-value" data-key="${key}" type="number" step="any" inputmode="decimal"${max} value="${app.escapeAttr(d.value)}">`;
 };
@@ -1887,10 +1937,19 @@ app.trainingPlayerCollectionFor = function trainingPlayerCollectionFor(occurrenc
 app.trainingResultValueText = function trainingResultValueText(type,row,prefix){
   if(type==='success_attempts'){
     const successes=row?.[`${prefix}_successes`],attempts=row?.[`${prefix}_attempts`];
-    return successes==null&&attempts==null?'À compléter':`${successes??'—'}/${attempts??'—'}`;
+    const faults=row?.[`${prefix}_direct_faults`];
+    if(successes==null&&attempts==null&&faults==null)return 'À compléter';
+    return `${successes??'—'}/${attempts??'—'} · Fautes directes ${faults??'—'}`;
   }
   const value=row?.[`${prefix}_numeric_value`];
   return value==null?'À compléter':String(value);
+};
+
+app.trainingPlayerValuesHtml = function trainingPlayerValuesHtml(type,row){
+  return [['Joueur','player'],['Coach','coach']].map(([label,prefix])=>{
+    const note=row[`${prefix}_note`];
+    return `<span>${label} <strong>${app.escapeHtml(app.trainingResultValueText(type,row,prefix))}</strong>${note?`<small>${app.escapeHtml(note)}</small>`:''}</span>`;
+  }).join('');
 };
 
 app.trainingPlayerCollectionHtml = function trainingPlayerCollectionHtml(ex){
@@ -1903,7 +1962,7 @@ app.trainingPlayerCollectionHtml = function trainingPlayerCollectionHtml(ex){
   const state=rows[0].collection_state;
   const discrepancies=pending.map(row=>`<div class="trainingPlayerDiscrepancy" data-declaration-id="${app.escapeAttr(row.declaration_id)}">
     <div class="name">${app.escapeHtml(row.player_name)}</div>
-    <div class="trainingPlayerValues"><span>Joueur <strong>${app.escapeHtml(app.trainingResultValueText(ex.measurement_type,row,'player'))}</strong>${row.player_note?`<small>${app.escapeHtml(row.player_note)}</small>`:''}</span><span>Coach <strong>${app.escapeHtml(app.trainingResultValueText(ex.measurement_type,row,'coach'))}</strong>${row.coach_note?`<small>${app.escapeHtml(row.coach_note)}</small>`:''}</span></div>
+    <div class="trainingPlayerValues">${app.trainingPlayerValuesHtml(ex.measurement_type,row)}</div>
     <div class="trainingPlayerCollectionActions"><button type="button" class="ghost" data-player-arbitrate="coach">Conserver la valeur coach</button><button type="button" class="primary" data-player-arbitrate="player">Utiliser la valeur joueur</button></div>
   </div>`).join('');
   return `<div class="trainingPlayerCollection ${state==='locked'?'locked':''}">
@@ -1933,6 +1992,7 @@ app.loadTrainingPlayerCollections = async function loadTrainingPlayerCollections
     const ex=byOccurrence.get(row.occurrence_id);if(!ex)return;
     const key=app.trainingDraftKey(ex.localKey,row.player_id);
     const value={successes:String(row.coach_successes??''),attempts:String(row.coach_attempts??''),
+      ...(ex.measurement_type==='success_attempts'?{directFaults:String(row.coach_direct_faults??'')}:{}),
       value:String(row.coach_numeric_value??''),note:row.coach_note||''};
     const entry=baseline?.results.find(item=>item.occurrenceId===row.occurrence_id&&item.playerId===row.player_id);
     if(entry)Object.assign(entry,value);
@@ -2016,7 +2076,9 @@ app.arbitrateTrainingPlayerResult = async function arbitrateTrainingPlayerResult
     const loadToken=app.trainingState.editorLoadToken;
     const merge=app.trainingCollectionMergeSnapshot(ex,row.declaration_id);
     const lease=app.trainingLeaseState;
-    const {data,error}=await app.db.rpc('arbitrate_training_player_result',{
+    const rpc=ex.measurement_type==='success_attempts'
+      ?'arbitrate_training_player_result_with_direct_faults':'arbitrate_training_player_result';
+    const {data,error}=await app.db.rpc(rpc,{
       p_declaration_id:row.declaration_id,p_choice:choice,p_expected_result_id:row.result_id,
       p_expected_result_version:row.result_version,p_editor_instance_id:lease.instanceId,p_lease_token:lease.token
     });
@@ -2674,7 +2736,7 @@ app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{
       .select('position,variant,target,focus,occurrence_id,exercise:exercises!training_session_exercises_exercise_id_fkey(id,name,category,category_id,copied_from_exercise_id,measurement_type,description,objective,attack_instruction,defense_instruction)')
       .eq('session_id',sessionId).order('position'),
     app.db.from('training_results')
-      .select('id,occurrence_id,exercise_id,player_id,successes,attempts,numeric_value,note,variant,result_version')
+      .select('id,occurrence_id,exercise_id,player_id,successes,attempts,direct_faults,numeric_value,note,variant,result_version')
       .eq('session_id',sessionId),
     app.db.from('training_exercise_occurrences').select('id').eq('session_id',sessionId).eq('active',true),
     app.db.from('training_tactical_diagrams').select('id,occurrence_id,document,position,version,updated_at').eq('session_id',sessionId).order('position',{ascending:true})
@@ -2740,6 +2802,7 @@ app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{
     app.trainingState.resultDraft[app.trainingDraftKey(ex.localKey,r.player_id)]={
       successes:r.successes==null?'':String(r.successes),
       attempts:r.attempts==null?'':String(r.attempts),
+      ...(ex.measurement_type==='success_attempts'&&Object.hasOwn(r,'direct_faults')?{directFaults:String(r.direct_faults??'')}:{}),
       value:r.numeric_value==null?'':String(r.numeric_value),
       note:r.note||''
     };
@@ -2888,6 +2951,12 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     if(!groupId||!group){if(autosave)app.setTrainingCloudStatus('incomplete');else app.trainingStatus('Choisis un groupe.',true);return}
     const withoutFocus=saveDocument.sessionExercises.find(ex=>app.isDualExercise(ex)&&!ex.focus);
     if(withoutFocus){if(autosave)app.setTrainingCloudStatus('incomplete');else app.trainingStatus(`Choisis le focus Attaque ou Défense pour « ${withoutFocus.name} ».`,true);return}
+    const countIssue=app.trainingResultCountIssue(saveDocument);
+    if(countIssue){
+      app.setTrainingCloudStatus('incomplete',{text:countIssue});
+      if(!autosave)app.trainingStatus(countIssue,true);
+      return;
+    }
 
     // La sauvegarde transite exclusivement par l'enveloppe transactionnelle occurrence-aware
     // qui délègue à save_training_session_player_results : aucune écriture directe sur les tables
@@ -2934,6 +3003,8 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     }));
     const occurrences=app.trainingOccurrenceManifest(saveDocument);
     const results=[];
+    const lockedResults=new Set((app.trainingState.playerCollectionRows||[])
+      .filter(row=>row.collection_state==='locked'&&row.declaration_id).map(row=>row.result_id));
     saveDocument.sessionExercises.forEach(ex=>{
       presentIds.forEach(playerId=>{
         const resultKey=app.trainingDraftKey(ex.localKey,playerId);
@@ -2941,11 +3012,17 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
         const meta=app.trainingState.resultMeta[resultKey]||null;
         const note=(d.note||'').trim()||null;
         if(ex.measurement_type==='success_attempts'){
-          if(d.successes===''&&d.attempts===''&&!note){if(meta)results.push({occurrence_id:ex.occurrenceId,exercise_id:ex.id,player_id:playerId,delete_result:true,expected_result_id:meta.id,expected_result_version:meta.version});return}
+          const faults=d.directFaults??'';
+          const faultPatch=Object.hasOwn(d,'directFaults')?{direct_faults:faults===''?null:Number(faults)}:{};
+          if(d.successes===''&&d.attempts===''&&faults===''&&!note&&!lockedResults.has(meta?.id)){
+            if(meta)results.push({occurrence_id:ex.occurrenceId,exercise_id:ex.id,player_id:playerId,delete_result:true,
+              expected_result_id:meta.id,expected_result_version:meta.version,...faultPatch});
+            return;
+          }
           results.push({
             occurrence_id:ex.occurrenceId,exercise_id:ex.id,player_id:playerId,
             successes:d.successes===''?null:Number(d.successes),
-            attempts:d.attempts===''?null:Number(d.attempts),note,
+            attempts:d.attempts===''?null:Number(d.attempts),...faultPatch,note,
             expected_result_id:meta?.id||null,expected_result_version:meta?.version??null
           });
         }else{
@@ -3037,7 +3114,15 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
       }
     }
     if(app.trainingState.playerCollectionRows.length){
-      await app.loadTrainingPlayerCollections().catch(error=>console.warn('[training collections] refresh after save',error));
+      const collectionRows=await app.loadTrainingPlayerCollections().catch(error=>{
+        console.warn('[training collections] refresh after save',error);
+        return [];
+      });
+      const displayed=new Map(app.$$('.trainingPlayerDiscrepancy').map(el=>[el.dataset.declarationId,el]));
+      for(const row of collectionRows){
+        const values=displayed.get(row.declaration_id)?.querySelector('.trainingPlayerValues');
+        if(values)values.innerHTML=app.trainingPlayerValuesHtml(row.measurement_type,row);
+      }
     }
     app.clearSavedTrainingOccurrenceCopySources(occurrences);
     app.syncTrainingTacticalReadOnly?.();
@@ -3154,7 +3239,8 @@ app.loadPlayerHistory = async playerId => {
   box.innerHTML=entries.map(session=>{
     const body=results.filter(r=>r.session_id===session.id).map(r=>{
       const exercise=exercises.get(r.exercise_id);
-      const value=r.attempts!=null||r.successes!=null?`${r.successes??'—'} / ${r.attempts??'—'}`:r.numeric_value??'—';
+      const counts=exercise?.measurement_type==='success_attempts'||r.attempts!=null||r.successes!=null||r.direct_faults!=null;
+      const value=counts?`${r.successes??'—'} / ${r.attempts??'—'} · Fautes directes ${r.direct_faults??'—'}`:r.numeric_value??'—';
       return `<div class="historyItem"><strong>${app.escapeHtml(exercise?.name||'Exercice historique')}</strong><div>${app.escapeHtml(value)}</div>${r.note?`<div class="small">${app.escapeHtml(r.note)}</div>`:''}</div>`;
     }).join('');
     return `<section class="historyItem"><strong>${app.escapeHtml(app.formatDateShort(session.trained_on))} · ${app.escapeHtml(session.theme||session.label||'Entraînement')}</strong>${body||'<div class="small">Présent, sans résultat individuel enregistré.</div>'}</section>`;

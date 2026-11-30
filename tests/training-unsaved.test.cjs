@@ -163,14 +163,15 @@ function store({writable=false}={}){
         });
         tables.training_attendance=(tables.training_attendance||[]).filter(row=>row.session_id!==id)
           .concat((req.p_attendance||[]).map(row=>({session_id:id,player_id:row.player_id,present:!!row.present})));
-        const occurrencesByStatsPosition=new Map((req.p_occurrences||[]).filter(row=>row.stats_position!=null).map(row=>[row.stats_position,row.occurrence_id]));
+        const occurrencesByStatsPosition=new Map((req.p_occurrences||[]).filter(row=>row.stats_position!=null).map(row=>[row.stats_position,row.id]));
         tables.training_session_exercises=(tables.training_session_exercises||[]).filter(row=>row.session_id!==id)
           .concat((req.p_exercises||[]).map(row=>({session_id:id,exercise_id:row.exercise_id,position:row.position,
             variant:row.variant??null,target:row.target??null,focus:row.focus??null,
             occurrence_id:occurrencesByStatsPosition.get(row.position)||null,exercise:EXERCISE})));
         tables.training_results=(tables.training_results||[]).filter(row=>row.session_id!==id)
           .concat((req.p_results||[]).map(row=>({session_id:id,occurrence_id:row.occurrence_id,exercise_id:row.exercise_id,player_id:row.player_id,
-            successes:row.successes??null,attempts:row.attempts??null,numeric_value:row.numeric_value??null,note:row.note??null,variant:null,result_version:1})));
+            successes:row.successes??null,attempts:row.attempts??null,direct_faults:row.direct_faults??null,
+            numeric_value:row.numeric_value??null,note:row.note??null,variant:null,result_version:1})));
       };
       if(!req.p_session_id){
         const teamInWorkspace=tables.teams.some(team=>team.id===req.p_team_id&&team.workspace_id===req.p_workspace_id);
@@ -593,6 +594,7 @@ test('local restoration preserves attendance and exact result values',async t=>{
   const first={};const second={};t.after(()=>first.page?.close());t.after(()=>second.page?.close());
   const app=await open(first,{existing:true});
   first.page.$('.tr-success').value='9';first.page.$('.tr-attempts').value='11';first.page.$('.tr-note').value='Note résultat exacte\nDeuxième ligne';
+  first.page.$('.tr-direct-faults').value='2';
   first.page.$('.tr-note').dispatchEvent(new first.page.w.Event('input',{bubbles:true}));
   first.page.$('#trainingAttendance input[value="p2"]').checked=true;
   app.persistTrainingLocalDraft();const record=serializedDraft(app);
@@ -603,7 +605,31 @@ test('local restoration preserves attendance and exact result values',async t=>{
   assert.equal(second.page.$('#trainingAttendance input[value="p2"]').checked,true);
   assert.equal(second.page.$('.tr-success').value,'9');
   assert.equal(second.page.$('.tr-attempts').value,'11');
+  assert.equal(second.page.$('.tr-direct-faults').value,'2');
   assert.equal(second.page.$('.tr-note').value,'Note résultat exacte\nDeuxième ligne');
+});
+
+test('direct faults validate before cloud autosave and reload as zero',async t=>{
+  const ui={};t.after(()=>ui.page?.close());
+  const app=await open(ui,{existing:true});
+  const field=ui.page.$('.tr-direct-faults');
+  assert.equal(field.value,'','a historical result starts blank');
+  const edit=value=>{field.value=value;field.dispatchEvent(new ui.page.w.Event('input',{bubbles:true}))};
+  edit('3');
+  await runCloudAutosave(ui);
+  assert.equal(rpcCalls(ui).length,0);
+  assert.match(ui.page.$('#trainingCloudStatus').textContent,/dépasser les tentatives/);
+  edit('0');
+  await runCloudAutosave(ui);
+  assert.equal(rpcCalls(ui).at(-1).values.p_results[0].direct_faults,0);
+  assert.equal(ui.tablesRef.training_results[0].direct_faults,0);
+  await app.editTrainingSessionById('s1',{skipRecovery:true});
+  assert.equal(ui.page.$('.tr-direct-faults').value,'0');
+  const olderDraft=app.trainingEditorDocument();
+  delete olderDraft.resultMeta;
+  for(const result of Object.values(olderDraft.resultDraft))delete result.directFaults;
+  await app.applyTrainingEditorDocument(olderDraft,{loadPlayers:false,reuseResultMeta:true});
+  assert.equal(ui.page.$('.tr-direct-faults').value,'0','a pre-feature draft cannot reset the recorded count');
 });
 
 test('a deleted block can be undone with all of its content',async t=>{

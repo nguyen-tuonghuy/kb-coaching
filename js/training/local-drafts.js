@@ -14,7 +14,8 @@
       &&Array.isArray(document.planBlocks)
       &&Array.isArray(document.sessionExercises)
       &&Array.isArray(document.attendance)
-      &&typeof document.resultDraft==='object'&&document.resultDraft!==null&&!Array.isArray(document.resultDraft);
+      &&typeof document.resultDraft==='object'&&document.resultDraft!==null&&!Array.isArray(document.resultDraft)
+      &&(document.resultMeta==null||(typeof document.resultMeta==='object'&&!Array.isArray(document.resultMeta)));
   }
 
   function validRecord(record){
