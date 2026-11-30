@@ -263,6 +263,7 @@ const exercises=[...app.trainingState.sessionExercises]
         playerId,
         successes:String(draft.successes??''),
         attempts:String(draft.attempts??''),
+        ...(ex.measurement_type==='success_attempts'?{directFaults:String(draft.directFaults??'')}:{}),
         value:String(draft.value??''),
         note:String(draft.note??'')
       });
@@ -526,7 +527,8 @@ app.trainingEditorDocument = function trainingEditorDocument({capture=true}={}){
       ...(!app.trainingState.currentSessionId&&input.dataset.attendanceDefault===String(input.checked)?{usesDefault:true}:{}),
       ...(!app.trainingState.attendanceStartedAt&&input.dataset.coachChoice?{coachChoice:true}:{})
     })),
-    resultDraft:JSON.parse(JSON.stringify(app.trainingState.resultDraft||{}))
+    resultDraft:JSON.parse(JSON.stringify(app.trainingState.resultDraft||{})),
+    ...(app.trainingState.currentSessionId?{resultMeta:JSON.parse(JSON.stringify(app.trainingState.resultMeta||{}))}:{})
   };
 };
 
@@ -599,7 +601,7 @@ app.trainingResultsChangedDuringSave = function trainingResultsChangedDuringSave
   return false;
 };
 
-app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointReason='',preserveCurrent=false,scheduleCloud=true}={}){
+app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointReason='',preserveCurrent=false,scheduleCloud=true,synchronized=false,advanceCheckpoint=null}={}){
   const local=app.trainingLocalState;
   if(local.timer){clearTimeout(local.timer);local.timer=null}
   if(local.suppressed||local.groupTransition||app.$('#trainingSession')?.classList.contains('hidden'))return {ok:true,skipped:true};
@@ -609,7 +611,7 @@ app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointRe
   if(scheduleCloud&&!app.trainingSaveInFlight)app.scheduleTrainingCloudSave();
   const document=app.trainingEditorDocument(),candidate=app.trainingDraftCandidate(document);
   if(!candidate)return {ok:false,kind:'context'};
-  const result=local.store.write(candidate,{checkpointReason,preserveCurrent});
+  const result=local.store.write(candidate,{checkpointReason,preserveCurrent,synchronized,advanceCheckpoint});
   if(!result.ok){
     if(result.kind==='conflict'){
       app.registerTrainingTabConflict({draftId:local.draftId,sessionId:app.trainingState.currentSessionId||null,revision:result.record?.revision,ownerTabId:result.record?.ownerTabId,savedAt:result.record?.savedAt});
@@ -621,7 +623,7 @@ app.persistTrainingLocalDraft = function persistTrainingLocalDraft({checkpointRe
   }
   local.revision=result.record.revision;local.conflict=null;
   if(checkpointReason)local.lastCheckpointAt=Date.now();
-  app.setTrainingLocalStatus(`Brouillon sauvegardé sur cet appareil à ${app.trainingLocalTime(result.record.savedAt)}`,'local');
+  if(!synchronized)app.setTrainingLocalStatus(`Brouillon sauvegardé sur cet appareil à ${app.trainingLocalTime(result.record.savedAt)}`,'local');
   app.$('#openTrainingLocalHistory')?.classList.toggle('hidden',!result.record.history.length);
   local.channel?.postMessage({draftId:local.draftId,sessionId:result.record.sessionId,revision:local.revision,ownerTabId:local.tabId,savedAt:result.record.savedAt});
   return result;
@@ -653,6 +655,22 @@ app.removeCurrentTrainingLocalDraft = function removeCurrentTrainingLocalDraft()
   return result;
 };
 
+app.settleTrainingLocalDraft = function settleTrainingLocalDraft(advanceCheckpoint=null){
+  const identity=app.trainingDraftIdentity();
+  const local=app.trainingLocalState;
+  const record=identity?local.store.read(identity).record:null;
+  if(record?.synchronized&&!advanceCheckpoint)return {ok:true};
+  if(record?.history.some(entry=>entry.retained)){
+    return app.persistTrainingLocalDraft({scheduleCloud:false,synchronized:true,advanceCheckpoint});
+  }
+  const removed=app.removeCurrentTrainingLocalDraft();
+  if(removed.ok){
+    local.revision=0;
+    app.$('#openTrainingLocalHistory')?.classList.add('hidden');
+  }
+  return removed;
+};
+
 // Les événements de cycle de vie ne doivent pas recréer un brouillon après une
 // synchronisation réussie. Une sauvegarde en vol reste toutefois conservatrice :
 // sa réponse peut échouer ou ne pas encore couvrir une modification récente.
@@ -663,10 +681,9 @@ app.reconcileTrainingLocalDraft = function reconcileTrainingLocalDraft({checkpoi
     return app.persistTrainingLocalDraft({checkpointReason,scheduleCloud});
   }
   if(local.timer){clearTimeout(local.timer);local.timer=null}
-  const removed=app.removeCurrentTrainingLocalDraft();
+  const removed=app.settleTrainingLocalDraft();
   if(removed.ok){
-    local.revision=0;local.conflict=null;
-    app.$('#openTrainingLocalHistory')?.classList.add('hidden');
+    local.conflict=null;
     app.refreshTrainingLocalHome?.();
   }
   return removed;
@@ -680,7 +697,10 @@ app.abandonTrainingLocalDraft = function abandonTrainingLocalDraft(){
 };
 
 app.showTrainingUndo = function showTrainingUndo(message,undo){
-  app.trainingLocalState.undo=undo;
+  const local=app.trainingLocalState;
+  local.undo=undo.type==='document'
+    ?{...undo,sessionId:app.trainingState.currentSessionId||null,baseVersion:local.baseVersion}
+    :undo;
   app.$('#trainingUndoMessage').textContent=message;
   app.$('#undoTrainingAction').classList.remove('hidden');
   app.$('#trainingUndoNotice').classList.remove('hidden');
@@ -688,8 +708,19 @@ app.showTrainingUndo = function showTrainingUndo(message,undo){
 
 app.undoTrainingAction = function undoTrainingAction(){
   if(!app.trainingLeaseCanMutate())return;
-  const undo=app.trainingLocalState.undo;if(!undo)return;
-  app.trainingLocalState.undo=null;app.$('#trainingUndoNotice').classList.add('hidden');
+  const local=app.trainingLocalState;
+  const undo=local.undo;if(!undo)return;
+  if(undo.type==='document'){
+    if(app.trainingSaveInFlight){
+      app.$('#trainingUndoMessage').textContent='Attends la fin de l’enregistrement avant d’annuler.';
+      return;
+    }
+    if(app.trainingCloudState.conflict||undo.sessionId!==(app.trainingState.currentSessionId||null)||undo.baseVersion!==local.baseVersion){
+      app.$('#trainingUndoMessage').textContent='Cette annulation repose sur une autre version cloud. Consulte les versions locales.';
+      return;
+    }
+  }
+  local.undo=null;app.$('#trainingUndoNotice').classList.add('hidden');
   if(undo.type==='block'){
     app.trainingState.planBlocks.splice(Math.min(undo.index,app.trainingState.planBlocks.length),0,undo.block);
     app.recalculateTrainingPlanTimes();app.syncPlanStatExercises();app.renderTrainingPlan();app.renderTrainingExerciseCards();
@@ -760,12 +791,13 @@ app.scheduleTrainingCloudSave=function scheduleTrainingCloudSave({delay=null}={}
 
 // Mêmes contrôles métier que la sauvegarde manuelle, évalués sans message d'erreur :
 // une séance incomplète reste « À compléter » et n'ouvre jamais de dialogue.
-app.trainingSessionIsSavable=function trainingSessionIsSavable(){
+app.trainingSessionIsSavable=function trainingSessionIsSavable({report=false}={}){
   const document=app.trainingEditorDocument();
-  if(!document.fields.groupId)return false;
-  if(!app.groupState.groups.some(group=>group.id===document.fields.groupId))return false;
-  if(document.sessionExercises.some(ex=>app.isDualExercise(ex)&&!ex.focus))return false;
-  return true;
+  const ready=!!document.fields.groupId&&app.groupState.groups.some(group=>group.id===document.fields.groupId)
+    &&!document.sessionExercises.some(ex=>app.isDualExercise(ex)&&!ex.focus);
+  const issue=ready?app.trainingResultCountIssue(document):null;
+  if(report&&(!ready||issue))app.setTrainingCloudStatus('incomplete',{text:issue});
+  return ready&&!issue;
 };
 
 app.runTrainingCloudAutosave=async function runTrainingCloudAutosave(){
@@ -783,7 +815,7 @@ app.runTrainingCloudAutosave=async function runTrainingCloudAutosave(){
     app.setTrainingCloudStatus(app.trainingState.currentSessionId?'saved':'idle');
     return;
   }
-  if(!app.trainingSessionIsSavable()){app.setTrainingCloudStatus('incomplete');return}
+  if(!app.trainingSessionIsSavable({report:true}))return;
   await app.saveTrainingSession({autosave:true});
 };
 
@@ -817,9 +849,9 @@ app.showTrainingCloudConflictBanner=function showTrainingCloudConflictBanner(){
 app.hideTrainingCloudConflictBanner=function hideTrainingCloudConflictBanner(){
   app.$('#trainingCloudConflictNotice')?.classList.add('hidden');
 };
-app.registerTrainingCloudConflict=function registerTrainingCloudConflict(remoteUpdatedAt){
+app.registerTrainingCloudConflict=function registerTrainingCloudConflict(remoteUpdatedAt,{resultConflict=false}={}){
   const cloud=app.trainingCloudState;
-  cloud.conflict={remoteUpdatedAt:remoteUpdatedAt||null};
+  cloud.conflict={remoteUpdatedAt:remoteUpdatedAt||null,resultConflict};
   app.stopTrainingCloudTimers();
   app.setTrainingCloudStatus('conflict');
   app.showTrainingCloudConflictBanner();
@@ -855,7 +887,7 @@ app.initTrainingCloudAutosave=function initTrainingCloudAutosave(){
   });
 };
 
-app.applyTrainingEditorDocument = async function applyTrainingEditorDocument(document,{loadPlayers=true}={}){
+app.applyTrainingEditorDocument = async function applyTrainingEditorDocument(document,{loadPlayers=true,reuseResultMeta=false}={}){
   if(!app.trainingLocalState.store.validDocument(document))throw new Error('Ce brouillon local est incompatible.');
   const fields=document.fields;
   const state=app.trainingState;
@@ -872,11 +904,31 @@ app.applyTrainingEditorDocument = async function applyTrainingEditorDocument(doc
   app.$('#trainingNotes').value=fields.notes||'';app.$('#trainingPlanStart').value=fields.planStart||'13:30';
   if(loadPlayers)await app.fetchTrainingPlayers(fields.groupId||null);
   app.trainingState.planBlocks=app.hydrateTrainingPlanBlocks(JSON.parse(JSON.stringify(document.planBlocks)));
+  const previousKeys=new Map(state.sessionExercises.map(ex=>[ex.occurrenceId,ex.localKey]));
+  const previousResults=state.resultDraft;
+  const previousMeta=state.resultMeta;
   app.trainingState.sessionExercises=JSON.parse(JSON.stringify(document.sessionExercises)).map(exercise=>({...exercise,
     occurrenceId:app.isTrainingOccurrenceId(exercise.occurrenceId)?exercise.occurrenceId:app.newUuid()}));
   app.trainingState.resultDraft=JSON.parse(JSON.stringify(document.resultDraft));
-  // Un brouillon local ne porte pas les versions cloud des resultats verrouilles.
-  app.trainingState.resultMeta={};
+  // Replay the original result versions for a linked draft. A copied draft
+  // never carries cloud row identities into the new session.
+  app.trainingState.resultMeta=state.currentSessionId?JSON.parse(JSON.stringify(document.resultMeta||{})):{};
+  if(state.currentSessionId){
+    for(const exercise of state.sessionExercises){
+      const previousKey=previousKeys.get(exercise.occurrenceId);
+      if(!previousKey)continue;
+      for(const {playerId} of document.attendance){
+        const key=app.trainingDraftKey(exercise.localKey,playerId);
+        const before=app.trainingDraftKey(previousKey,playerId);
+        const draft=state.resultDraft[key];
+        const directFaults=previousResults[before]?.directFaults;
+        if(directFaults!==undefined&&(!draft||!Object.hasOwn(draft,'directFaults'))){
+          state.resultDraft[key]={...(draft||{successes:'',attempts:'',value:'',note:''}),directFaults};
+        }
+        if(reuseResultMeta&&!document.resultMeta&&previousMeta[before])state.resultMeta[key]=previousMeta[before];
+      }
+    }
+  }
   const attendance=new Map(document.attendance.map(item=>[String(item.playerId),item]));
   app.$$('#trainingAttendance input').forEach(input=>{
     const item=attendance.get(String(input.value));
@@ -935,7 +987,9 @@ app.restoreTrainingDraftRecord = async function restoreTrainingDraftRecord(recor
       const keep=document.createElement('button');keep.type='button';keep.className='ghost';keep.textContent='Garder le brouillon';keep.onclick=app.closeTrainingRecoveryDialog;app.$('#trainingRecoveryActions').append(copy,keep);return;
     }
   }
-  if(record.sessionId&&source&&!acceptConflict&&record.baseUpdatedAt&&source.updated_at&&record.baseUpdatedAt!==source.updated_at){
+  const changed=(record.baseVersion!=null&&source?.version!=null&&record.baseVersion!==source.version)
+    ||(record.baseUpdatedAt&&source?.updated_at&&record.baseUpdatedAt!==source.updated_at);
+  if(record.sessionId&&source&&!acceptConflict&&changed){
     app.openTrainingRecoveryDialog('Deux versions de cette séance existent','La séance enregistrée sur le cloud a été modifiée depuis la création de ce brouillon. Aucun écrasement ne sera effectué automatiquement.');
     const body=app.$('#trainingRecoveryBody');
     body.innerHTML=`<div class="warning"><strong>Version locale</strong><div class="small">Sauvegardée le ${app.escapeHtml(new Date(record.savedAt).toLocaleString('fr-FR'))}</div></div><div class="trainingRecoveryItem" style="margin-top:9px"><strong>Version cloud</strong><div class="small">Enregistrée le ${app.escapeHtml(new Date(source.updated_at).toLocaleString('fr-FR'))}</div></div>`;
@@ -956,11 +1010,13 @@ app.restoreTrainingDraftRecord = async function restoreTrainingDraftRecord(recor
     app.trainingState.sessionWorkspaceId=source.workspace_id??null;
     app.trainingState.sessionTeamId=source.team_id??null;
   }
-  app.beginTrainingLocalDraft({draftId:record.draftId,revision:record.revision,baseUpdatedAt:asCopy?null:record.baseUpdatedAt,baseVersion:asCopy?null:(source?.version??record.baseVersion),sourceSessionId:asCopy?(record.sessionId||record.sourceSessionId):record.sourceSessionId});
+  app.beginTrainingLocalDraft({draftId:record.draftId,revision:record.revision,baseUpdatedAt:asCopy?null:record.baseUpdatedAt,baseVersion:asCopy?null:record.baseVersion,sourceSessionId:asCopy?(record.sessionId||record.sourceSessionId):record.sourceSessionId});
   const restoredDocument=asCopy
     ?app.rekeyTrainingEditorDocument(record.document,record.sessionId||record.sourceSessionId||null)
     :record.document;
-  await app.applyTrainingEditorDocument(restoredDocument);
+  await app.applyTrainingEditorDocument(restoredDocument,{
+    reuseResultMeta:!asCopy&&record.baseVersion!=null&&record.baseVersion===source?.version
+  });
   app.scheduleTrainingLocalDraft();
   app.refreshTrainingLocalHome();
 };
@@ -971,10 +1027,48 @@ app.renderTrainingDraftRecoveryList = function renderTrainingDraftRecoveryList(r
   records.forEach(record=>{
     const item=document.createElement('div');item.className='trainingRecoveryItem';
     const saved=record.savedAt?new Date(record.savedAt).toLocaleString('fr-FR'):'date inconnue';
-    item.innerHTML=`<div class="trainingRecoveryItemHead"><div><strong>${app.escapeHtml(record.meta?.theme||'Séance sans thème')}</strong><div class="small">${app.escapeHtml(record.meta?.groupName||'Groupe non indiqué')}${record.meta?.date?' · '+app.escapeHtml(record.meta.date):''}</div><div class="small">Sauvegardé le ${app.escapeHtml(saved)} · ${record.meta?.blockCount||0} bloc${record.meta?.blockCount===1?'':'s'}</div></div></div><div class="trainingRecoveryItemActions"><button class="primary" type="button" data-restore>${history?'Restaurer cette version':'Restaurer le brouillon'}</button>${history?'':'<button class="ghost dangerAction" type="button" data-delete>Supprimer ce brouillon</button>'}</div>`;
-    item.querySelector('[data-restore]').onclick=()=>{
+    item.innerHTML=`<div class="trainingRecoveryItemHead"><div><strong>${app.escapeHtml(record.meta?.theme||'Séance sans thème')}</strong><div class="small">${app.escapeHtml(record.meta?.groupName||'Groupe non indiqué')}${record.meta?.date?' · '+app.escapeHtml(record.meta.date):''}</div><div class="small">Sauvegardé le ${app.escapeHtml(saved)} · ${record.meta?.blockCount||0} bloc${record.meta?.blockCount===1?'':'s'}</div></div></div><div class="trainingRecoveryItemActions"><button class="primary" type="button" data-restore>${history?'Restaurer cette version':'Restaurer le brouillon'}</button>${history?'<button class="ghost hidden" type="button" data-restore-copy>Restaurer comme copie</button>':'<button class="ghost dangerAction" type="button" data-delete>Supprimer ce brouillon</button>'}</div>`;
+    const status=app.$('#trainingRecoveryStatus');
+    const copyButton=item.querySelector('[data-restore-copy]');
+    if(copyButton)copyButton.onclick=async()=>{
+      if(app.trainingSaveInFlight||app.trainingState.playerCollectionBusy){
+        status.textContent='Attends la fin de l’enregistrement avant de créer une copie.';
+        return;
+      }
+      if(app.trainingSessionIsDirty()&&!app.persistTrainingLocalDraft({scheduleCloud:false}).ok){
+        status.textContent='La version actuelle n’a pas pu être conservée sur cet appareil.';
+        return;
+      }
+      app.stopTrainingCloudTimers();
+      copyButton.disabled=true;
+      try{
+        await app.restoreTrainingDraftRecord({...record,draftId:app.newUuid(),revision:0,
+          sourceSessionId:record.sourceSessionId||app.trainingState.currentSessionId},{acceptConflict:true,asCopy:true});
+      }catch(error){app.openTrainingRecoveryDialog('Restauration impossible',error.message)}
+    };
+    item.querySelector('[data-restore]').onclick=async()=>{
       if(history){
-        app.checkpointTrainingLocalDraft('Avant restauration d’une version');
+        if(!app.trainingLeaseCanMutate())return;
+        const loadToken=app.trainingState.editorLoadToken;
+        let cloudVersion=null;
+        if(record.sessionId){
+          try{cloudVersion=(await app.fetchTrainingSessionParent(record.sessionId))?.version}
+          catch(error){app.$('#trainingRecoveryStatus').textContent=error.message;return}
+        }
+        if(loadToken!==app.trainingState.editorLoadToken||!app.trainingLeaseCanMutate()
+          ||!item.isConnected||app.$('#trainingRecoveryPopup').classList.contains('hidden'))return;
+        if(app.trainingSaveInFlight){
+          status.textContent='Attends la fin de l’enregistrement avant de restaurer une version.';
+          return;
+        }
+        if(app.trainingCloudState.conflict||record.sessionId!==app.trainingState.currentSessionId
+          ||record.baseVersion!==app.trainingLocalState.baseVersion
+          ||record.baseVersion!==cloudVersion){
+          status.textContent='Cette version locale repose sur une autre version cloud. Tu peux la restaurer dans une nouvelle séance indépendante.';
+          copyButton.classList.remove('hidden');
+          return;
+        }
+        if(!app.checkpointTrainingLocalDraft('Avant restauration d’une version').ok)return;
         app.applyTrainingEditorDocument(record.document).then(()=>{app.persistTrainingLocalDraft({checkpointReason:'Version restaurée'});app.closeTrainingRecoveryDialog()}).catch(error=>{app.$('#trainingRecoveryStatus').textContent=error.message});
       }else app.restoreTrainingDraftRecord(record).catch(error=>{app.openTrainingRecoveryDialog('Restauration impossible',error.message)});
     };
@@ -1002,7 +1096,8 @@ app.openTrainingLocalHistory = function openTrainingLocalHistory(){
   const identity=app.trainingDraftIdentity();if(!identity)return;
   const result=app.trainingLocalState.store.read(identity);if(!result.ok||!result.record?.history.length)return;
   const current=result.record;
-  const records=[...current.history].reverse().map((entry,index)=>({...current,draftId:`history-${index}`,savedAt:entry.savedAt,document:entry.document,history:[],meta:app.trainingDraftMeta(entry.document)}));
+  const records=[...current.history].reverse().map((entry,index)=>({...current,draftId:`history-${index}`,savedAt:entry.savedAt,document:entry.document,
+    sessionId:entry.sessionId,baseVersion:entry.baseVersion,history:[],meta:app.trainingDraftMeta(entry.document)}));
   app.renderTrainingDraftRecoveryList(records,{history:true});
 };
 
@@ -1200,7 +1295,7 @@ app.initTrainingLocalDrafts = function initTrainingLocalDrafts(){
     };
   }
   window.addEventListener('storage',event=>{
-    if(!event.key?.startsWith(local.store.prefix)||!event.newValue)return;
+    if(!event.newValue||(!event.key?.startsWith(local.store.prefix)&&!event.key?.startsWith(local.store.archivePrefix)))return;
     try{
       const record=JSON.parse(event.newValue);
       const sameAccount=record.userId===app.currentUser?.id&&record.workspaceId===app.state.workspaceId;
@@ -1859,9 +1954,12 @@ app.captureTrainingResultDraft = function captureTrainingResultDraft(){
     const exKey=row.dataset.exercise,playerId=row.dataset.player;
     if(!exKey||!playerId)return;
     const key=app.trainingDraftKey(exKey,playerId);
+    const faults=row.querySelector('.tr-direct-faults');
+    const previous=app.trainingState.resultDraft[key];
     app.trainingState.resultDraft[key]={
       successes:row.querySelector('.tr-success')?.value ?? '',
       attempts:row.querySelector('.tr-attempts')?.value ?? '',
+      ...(faults&&(faults.value!==''||Object.hasOwn(previous||{},'directFaults'))?{directFaults:faults.value}:{}),
       value:row.querySelector('.tr-value')?.value ?? '',
       note:row.querySelector('.tr-note')?.value ?? ''
     };
@@ -1872,10 +1970,32 @@ app.getTrainingDraft = function getTrainingDraft(exKey,playerId){
   return app.trainingState.resultDraft[app.trainingDraftKey(exKey,playerId)]||{successes:'',attempts:'',value:'',note:''};
 };
 
+app.trainingResultCountIssue = function trainingResultCountIssue(document){
+  if(app.$$('.trainingCountGrid input').some(input=>input.validity.badInput)){
+    return 'Termine la saisie des compteurs avant d’enregistrer.';
+  }
+  const validate=window.KinballCoach.utils.trainingCountsError;
+  for(const ex of document.sessionExercises){
+    if(ex.measurement_type!=='success_attempts')continue;
+    if(!validate)return 'Actualise la page pour valider les compteurs.';
+    for(const {playerId,present} of document.attendance){
+      const result=document.resultDraft[app.trainingDraftKey(ex.localKey,playerId)];
+      if(!present||!result)continue;
+      const issue=validate(result.successes,result.attempts,result.directFaults);
+      if(issue)return `${ex.name} · ${issue}`;
+    }
+  }
+  return '';
+};
+
 app.resultInputsHtml = function resultInputsHtml(ex,p){
   const key=app.escapeAttr(`${ex.localKey}__${p.id}`);
   const d=app.getTrainingDraft(ex.localKey,p.id);
-  if(ex.measurement_type==='success_attempts') return `<div class="miniGrid"><div><label>Réussites</label><input class="tr-success" data-key="${key}" type="number" min="0" inputmode="numeric" value="${app.escapeAttr(d.successes)}"></div><div><label>Tentatives</label><input class="tr-attempts" data-key="${key}" type="number" min="0" inputmode="numeric" value="${app.escapeAttr(d.attempts)}"></div></div>`;
+  if(ex.measurement_type==='success_attempts') return `<div class="miniGrid trainingCountGrid">
+    <label class="field">Réussites<input class="tr-success" data-key="${key}" type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(d.successes)}"></label>
+    <label class="field">Tentatives<input class="tr-attempts" data-key="${key}" type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(d.attempts)}"></label>
+    <label class="field">Fautes directes<input class="tr-direct-faults" data-key="${key}" type="number" min="0" step="1" inputmode="numeric" value="${app.escapeAttr(d.directFaults??'')}"></label>
+  </div>`;
   let max=''; if(ex.measurement_type==='rating_5')max=' max="5"';if(ex.measurement_type==='rating_10')max=' max="10"';
   return `<label>${app.escapeHtml(app.measurementLabel(ex.measurement_type))}</label><input class="tr-value" data-key="${key}" type="number" step="any" inputmode="decimal"${max} value="${app.escapeAttr(d.value)}">`;
 };
@@ -1887,10 +2007,19 @@ app.trainingPlayerCollectionFor = function trainingPlayerCollectionFor(occurrenc
 app.trainingResultValueText = function trainingResultValueText(type,row,prefix){
   if(type==='success_attempts'){
     const successes=row?.[`${prefix}_successes`],attempts=row?.[`${prefix}_attempts`];
-    return successes==null&&attempts==null?'À compléter':`${successes??'—'}/${attempts??'—'}`;
+    const faults=row?.[`${prefix}_direct_faults`];
+    if(successes==null&&attempts==null&&faults==null)return 'À compléter';
+    return `${successes??'—'}/${attempts??'—'} · Fautes directes ${faults??'—'}`;
   }
   const value=row?.[`${prefix}_numeric_value`];
   return value==null?'À compléter':String(value);
+};
+
+app.trainingPlayerValuesHtml = function trainingPlayerValuesHtml(type,row){
+  return [['Joueur','player'],['Coach','coach']].map(([label,prefix])=>{
+    const note=row[`${prefix}_note`];
+    return `<span>${label} <strong>${app.escapeHtml(app.trainingResultValueText(type,row,prefix))}</strong>${note?`<small>${app.escapeHtml(note)}</small>`:''}</span>`;
+  }).join('');
 };
 
 app.trainingPlayerCollectionHtml = function trainingPlayerCollectionHtml(ex){
@@ -1903,7 +2032,7 @@ app.trainingPlayerCollectionHtml = function trainingPlayerCollectionHtml(ex){
   const state=rows[0].collection_state;
   const discrepancies=pending.map(row=>`<div class="trainingPlayerDiscrepancy" data-declaration-id="${app.escapeAttr(row.declaration_id)}">
     <div class="name">${app.escapeHtml(row.player_name)}</div>
-    <div class="trainingPlayerValues"><span>Joueur <strong>${app.escapeHtml(app.trainingResultValueText(ex.measurement_type,row,'player'))}</strong>${row.player_note?`<small>${app.escapeHtml(row.player_note)}</small>`:''}</span><span>Coach <strong>${app.escapeHtml(app.trainingResultValueText(ex.measurement_type,row,'coach'))}</strong>${row.coach_note?`<small>${app.escapeHtml(row.coach_note)}</small>`:''}</span></div>
+    <div class="trainingPlayerValues">${app.trainingPlayerValuesHtml(ex.measurement_type,row)}</div>
     <div class="trainingPlayerCollectionActions"><button type="button" class="ghost" data-player-arbitrate="coach">Conserver la valeur coach</button><button type="button" class="primary" data-player-arbitrate="player">Utiliser la valeur joueur</button></div>
   </div>`).join('');
   return `<div class="trainingPlayerCollection ${state==='locked'?'locked':''}">
@@ -1933,6 +2062,7 @@ app.loadTrainingPlayerCollections = async function loadTrainingPlayerCollections
     const ex=byOccurrence.get(row.occurrence_id);if(!ex)return;
     const key=app.trainingDraftKey(ex.localKey,row.player_id);
     const value={successes:String(row.coach_successes??''),attempts:String(row.coach_attempts??''),
+      ...(ex.measurement_type==='success_attempts'?{directFaults:String(row.coach_direct_faults??'')}:{}),
       value:String(row.coach_numeric_value??''),note:row.coach_note||''};
     const entry=baseline?.results.find(item=>item.occurrenceId===row.occurrence_id&&item.playerId===row.player_id);
     if(entry)Object.assign(entry,value);
@@ -2016,7 +2146,9 @@ app.arbitrateTrainingPlayerResult = async function arbitrateTrainingPlayerResult
     const loadToken=app.trainingState.editorLoadToken;
     const merge=app.trainingCollectionMergeSnapshot(ex,row.declaration_id);
     const lease=app.trainingLeaseState;
-    const {data,error}=await app.db.rpc('arbitrate_training_player_result',{
+    const rpc=ex.measurement_type==='success_attempts'
+      ?'arbitrate_training_player_result_with_direct_faults':'arbitrate_training_player_result';
+    const {data,error}=await app.db.rpc(rpc,{
       p_declaration_id:row.declaration_id,p_choice:choice,p_expected_result_id:row.result_id,
       p_expected_result_version:row.result_version,p_editor_instance_id:lease.instanceId,p_lease_token:lease.token
     });
@@ -2662,25 +2794,29 @@ app.duplicateTrainingSessionById = async function duplicateTrainingSessionById(s
 };
 
 app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{skipRecovery=false}={}){
-  const source=app.trainingState.recentSessions.find(s=>s.id===sessionId);
+  let source=app.trainingState.recentSessions.find(s=>s.id===sessionId);
   if(!source)return;
   const loadToken=++app.trainingState.editorLoadToken;
   if(app.trainingLeaseState.sessionId!==sessionId)await app.releaseTrainingSessionLease();
   if(loadToken!==app.trainingState.editorLoadToken)return;
 
-  const [{data:attendance,error:ae},{data:sessionExercises,error:xe},{data:results,error:re},{data:occurrences,error:oe},{data:tacticalDiagrams,error:te}]=await Promise.all([
+  const archive=app.trainingLocalState.store.list({userId:app.currentUser?.id,workspaceId:app.state.workspaceId,includeSynchronized:true})
+    .records.find(record=>record.synchronized&&record.sessionId===sessionId);
+  const [{data:attendance,error:ae},{data:sessionExercises,error:xe},{data:results,error:re},{data:occurrences,error:oe},{data:tacticalDiagrams,error:te},parent]=await Promise.all([
     app.db.from('training_attendance').select('player_id,present').eq('session_id',sessionId),
     app.db.from('training_session_exercises')
       .select('position,variant,target,focus,occurrence_id,exercise:exercises!training_session_exercises_exercise_id_fkey(id,name,category,category_id,copied_from_exercise_id,measurement_type,description,objective,attack_instruction,defense_instruction)')
       .eq('session_id',sessionId).order('position'),
     app.db.from('training_results')
-      .select('id,occurrence_id,exercise_id,player_id,successes,attempts,numeric_value,note,variant,result_version')
+      .select('id,occurrence_id,exercise_id,player_id,successes,attempts,direct_faults,numeric_value,note,variant,result_version')
       .eq('session_id',sessionId),
     app.db.from('training_exercise_occurrences').select('id').eq('session_id',sessionId).eq('active',true),
-    app.db.from('training_tactical_diagrams').select('id,occurrence_id,document,position,version,updated_at').eq('session_id',sessionId).order('position',{ascending:true})
+    app.db.from('training_tactical_diagrams').select('id,occurrence_id,document,position,version,updated_at').eq('session_id',sessionId).order('position',{ascending:true}),
+    archive?app.fetchTrainingSessionParent(sessionId):null
   ]);
   if(loadToken!==app.trainingState.editorLoadToken)return;
   if(ae)throw ae;if(xe)throw xe;if(re)throw re;if(oe)throw oe;
+  if(parent)source=parent;
 
   app.trainingState.currentSessionId=sessionId;
   app.trainingState.sessionGroupId=source.group_id;
@@ -2740,6 +2876,7 @@ app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{
     app.trainingState.resultDraft[app.trainingDraftKey(ex.localKey,r.player_id)]={
       successes:r.successes==null?'':String(r.successes),
       attempts:r.attempts==null?'':String(r.attempts),
+      ...(ex.measurement_type==='success_attempts'&&Object.hasOwn(r,'direct_faults')?{directFaults:String(r.direct_faults??'')}:{}),
       value:r.numeric_value==null?'':String(r.numeric_value),
       note:r.note||''
     };
@@ -2754,7 +2891,8 @@ app.editTrainingSessionById = async function editTrainingSessionById(sessionId,{
   app.$('#trainingSession').classList.remove('hidden');
   window.scrollTo({top:0,behavior:'instant'});
   app.markTrainingSessionBaseline();
-  app.beginTrainingLocalDraft({baseVersion:source.version??null,baseUpdatedAt:source.updated_at||null});
+  app.beginTrainingLocalDraft({draftId:archive?.draftId,revision:archive?.revision,baseVersion:source.version??null,baseUpdatedAt:source.updated_at||null});
+  if(archive)app.$('#openTrainingLocalHistory')?.classList.remove('hidden');
   if(!app.trainingLeaseCanMutate())await app.acquireTrainingSessionLease(sessionId);
   if(!skipRecovery)app.offerTrainingDraftRecovery({sessionId});
   app.resetTrainingAttendancePoll?.();
@@ -2804,7 +2942,27 @@ app.showTrainingSaveConflict = function showTrainingSaveConflict(remoteUpdatedAt
   // Copie : nouvelle séance sans lien de version vers une séance existante.
   const copy=document.createElement('button');copy.type='button';copy.className='ghost';copy.textContent='Enregistrer comme copie';copy.onclick=async()=>{const sourceSessionId=app.trainingState.currentSessionId;const copyDocument=app.rekeyTrainingEditorDocument(app.trainingEditorDocument(),sourceSessionId);app.closeTrainingRecoveryDialog();await app.releaseTrainingSessionLease();app.trainingState.currentSessionId=null;app.resetTrainingSessionContext();app.trainingLocalState.baseUpdatedAt=null;app.trainingLocalState.baseVersion=null;app.setTrainingLeaseStatus('idle');await app.applyTrainingEditorDocument(copyDocument,{loadPlayers:false});app.saveTrainingSession({forceOverwrite:true}).catch(error=>app.handleError('save training copy',error))};
   const overwrite=document.createElement('button');overwrite.type='button';overwrite.className='primary';overwrite.textContent='Écraser avec ma version';overwrite.onclick=()=>{app.closeTrainingRecoveryDialog();app.trainingLocalState.conflict=false;app.saveTrainingSession({forceOverwrite:true}).catch(error=>app.handleError('overwrite training session',error))};
-  actions.append(stay,cloud,copy,overwrite);
+  actions.append(stay,cloud,copy);
+  if(!app.trainingCloudState.conflict?.resultConflict)actions.append(overwrite);
+};
+
+// Advance a checkpoint only along the acknowledged version chain of this
+// draft. Its values stay historical, but the next save still uses real tokens.
+app.advanceTrainingCheckpoint = function advanceTrainingCheckpoint(entry,saved,result,changes){
+  if(entry.sessionId!==saved.p_session_id||entry.baseVersion!==saved.p_expected_version)return entry;
+  const document=entry.document;
+  const resultMeta={...document.resultMeta};
+  const exercises=new Map(document.sessionExercises.map(ex=>[ex.occurrenceId,ex.localKey]));
+  for(const {row,before,after} of changes){
+    const localKey=exercises.get(row.occurrence_id);
+    if(!localKey)continue;
+    const key=app.trainingDraftKey(localKey,row.player_id);
+    const current=resultMeta[key];
+    if((current?.id??null)!==before.id||(current?.version??null)!==before.version)return entry;
+    if(after)resultMeta[key]=after;
+    else delete resultMeta[key];
+  }
+  return {...entry,sessionId:result.session_id,baseVersion:result.version,document:{...document,resultMeta}};
 };
 
 app.trainingSavePromise=null;
@@ -2888,6 +3046,12 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     if(!groupId||!group){if(autosave)app.setTrainingCloudStatus('incomplete');else app.trainingStatus('Choisis un groupe.',true);return}
     const withoutFocus=saveDocument.sessionExercises.find(ex=>app.isDualExercise(ex)&&!ex.focus);
     if(withoutFocus){if(autosave)app.setTrainingCloudStatus('incomplete');else app.trainingStatus(`Choisis le focus Attaque ou Défense pour « ${withoutFocus.name} ».`,true);return}
+    const countIssue=app.trainingResultCountIssue(saveDocument);
+    if(countIssue){
+      app.setTrainingCloudStatus('incomplete',{text:countIssue});
+      if(!autosave)app.trainingStatus(countIssue,true);
+      return;
+    }
 
     // La sauvegarde transite exclusivement par l'enveloppe transactionnelle occurrence-aware
     // qui délègue à save_training_session_player_results : aucune écriture directe sur les tables
@@ -2934,6 +3098,8 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     }));
     const occurrences=app.trainingOccurrenceManifest(saveDocument);
     const results=[];
+    const lockedResults=new Set((app.trainingState.playerCollectionRows||[])
+      .filter(row=>row.collection_state==='locked'&&row.declaration_id).map(row=>row.result_id));
     saveDocument.sessionExercises.forEach(ex=>{
       presentIds.forEach(playerId=>{
         const resultKey=app.trainingDraftKey(ex.localKey,playerId);
@@ -2941,11 +3107,17 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
         const meta=app.trainingState.resultMeta[resultKey]||null;
         const note=(d.note||'').trim()||null;
         if(ex.measurement_type==='success_attempts'){
-          if(d.successes===''&&d.attempts===''&&!note){if(meta)results.push({occurrence_id:ex.occurrenceId,exercise_id:ex.id,player_id:playerId,delete_result:true,expected_result_id:meta.id,expected_result_version:meta.version});return}
+          const faults=d.directFaults??'';
+          const faultPatch=Object.hasOwn(d,'directFaults')?{direct_faults:faults===''?null:Number(faults)}:{};
+          if(d.successes===''&&d.attempts===''&&faults===''&&!note&&!lockedResults.has(meta?.id)){
+            if(meta)results.push({occurrence_id:ex.occurrenceId,exercise_id:ex.id,player_id:playerId,delete_result:true,
+              expected_result_id:meta.id,expected_result_version:meta.version,...faultPatch});
+            return;
+          }
           results.push({
             occurrence_id:ex.occurrenceId,exercise_id:ex.id,player_id:playerId,
             successes:d.successes===''?null:Number(d.successes),
-            attempts:d.attempts===''?null:Number(d.attempts),note,
+            attempts:d.attempts===''?null:Number(d.attempts),...faultPatch,note,
             expected_result_id:meta?.id||null,expected_result_version:meta?.version??null
           });
         }else{
@@ -3024,11 +3196,25 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
       void app.refreshTrainingAttendancePoll?.();
     }
     app.trainingState.persistedOccurrenceIds=new Set(occurrences.map(item=>item.id));
+    const changes=[];
     if(results.length){
-      const {data:stored,error}=await app.db.from('training_results').select('id,occurrence_id,player_id,result_version,variant').eq('session_id',result.session_id);
+      const {data:stored,error}=await app.db.from('training_results')
+        .select('id,occurrence_id,player_id,result_version,variant,session:training_sessions!inner(version)').eq('session_id',result.session_id);
       if(error)throw error;
       if(operationEpoch!==lease.epoch)return;
       const byKey=new Map((stored||[]).filter(row=>row.occurrence_id&&row.variant==null).map(row=>[`${row.occurrence_id}:${row.player_id}`,row]));
+      if((stored||[]).some(row=>row.session?.version!==result.version)){
+        throw {code:'40001',message:'Les résultats cloud ont changé pendant la synchronisation.'};
+      }
+      for(const row of results){
+        const remote=byKey.get(`${row.occurrence_id}:${row.player_id}`);
+        const before={id:row.expected_result_id??null,version:row.expected_result_version??null};
+        const matches=row.delete_result?!remote:remote&&(before.id
+          ?remote.id===before.id&&(remote.result_version===before.version||remote.result_version===before.version+1)
+          :remote.result_version===1);
+        if(!matches)throw {code:'40001',message:'Les résultats cloud ont changé pendant la synchronisation.'};
+        changes.push({row,before,after:remote?{id:remote.id,version:remote.result_version}:null});
+      }
       for(const ex of saveDocument.sessionExercises)for(const playerId of presentIds){
         const key=app.trainingDraftKey(ex.localKey,playerId);
         const row=byKey.get(`${ex.occurrenceId}:${playerId}`);
@@ -3037,7 +3223,15 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
       }
     }
     if(app.trainingState.playerCollectionRows.length){
-      await app.loadTrainingPlayerCollections().catch(error=>console.warn('[training collections] refresh after save',error));
+      const collectionRows=await app.loadTrainingPlayerCollections().catch(error=>{
+        console.warn('[training collections] refresh after save',error);
+        return [];
+      });
+      const displayed=new Map(app.$$('.trainingPlayerDiscrepancy').map(el=>[el.dataset.declarationId,el]));
+      for(const row of collectionRows){
+        const values=displayed.get(row.declaration_id)?.querySelector('.trainingPlayerValues');
+        if(values)values.innerHTML=app.trainingPlayerValuesHtml(row.measurement_type,row);
+      }
     }
     app.clearSavedTrainingOccurrenceCopySources(occurrences);
     app.syncTrainingTacticalReadOnly?.();
@@ -3053,15 +3247,19 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     app.clearTrainingCloudConflict();
     app.trainingCloudState.backoffMs=0;
     app.trainingSessionBaseline=saveSnapshot;
+    const advanceCheckpoint=!saveArgs.p_force&&!transferring
+      ?entry=>app.advanceTrainingCheckpoint(entry,saveArgs,result,changes):null;
+    const local=app.trainingLocalState;
+    if(advanceCheckpoint&&local.undo?.type==='document')local.undo=advanceCheckpoint(local.undo);
     const currentSnapshot=app.trainingSessionSnapshot();
     if(currentSnapshot===saveSnapshot&&!app.trainingResultsChangedDuringSave(saveDocument)){
-      const removed=app.removeCurrentTrainingLocalDraft();
-      if(removed.ok){app.trainingLocalState.revision=0;app.setTrainingLocalStatus('Séance enregistrée sur le cloud','cloud');app.$('#openTrainingLocalHistory')?.classList.add('hidden');app.refreshTrainingLocalHome()}
+      const settled=app.settleTrainingLocalDraft(advanceCheckpoint);
+      if(settled.ok){app.setTrainingLocalStatus('Séance enregistrée sur le cloud','cloud');app.refreshTrainingLocalHome()}
       app.setTrainingCloudStatus('saved');
     }else{
       // Des modifications sont arrivées pendant la RPC : on conserve le brouillon et on
       // reprogramme l'envoi des nouvelles modifications (le snapshot initial est enregistré).
-      app.persistTrainingLocalDraft({checkpointReason:'Modifications pendant l’enregistrement',scheduleCloud:false});
+      app.persistTrainingLocalDraft({checkpointReason:'Modifications pendant l’enregistrement',scheduleCloud:false,advanceCheckpoint});
       app.setTrainingCloudStatus('pending');
       app.scheduleTrainingCloudSave();
     }
@@ -3070,6 +3268,11 @@ app.runTrainingSessionSave = async function runTrainingSessionSave({forceOverwri
     return result;
   }catch(e){
     app.persistTrainingLocalDraft({scheduleCloud:false});
+    if(e?.code==='40001'){
+      app.registerTrainingCloudConflict(null,{resultConflict:true});
+      if(!autosave)app.showTrainingSaveConflict(null);
+      return;
+    }
     const leaseLost=e?.code==='55000'||/Bail d.edition|verrou/i.test(e?.message||'');
     const message=e?.message||String(e);
     if(leaseLost&&existingSessionId)await app.loseTrainingSessionLease();
@@ -3154,7 +3357,8 @@ app.loadPlayerHistory = async playerId => {
   box.innerHTML=entries.map(session=>{
     const body=results.filter(r=>r.session_id===session.id).map(r=>{
       const exercise=exercises.get(r.exercise_id);
-      const value=r.attempts!=null||r.successes!=null?`${r.successes??'—'} / ${r.attempts??'—'}`:r.numeric_value??'—';
+      const counts=exercise?.measurement_type==='success_attempts'||r.attempts!=null||r.successes!=null||r.direct_faults!=null;
+      const value=counts?`${r.successes??'—'} / ${r.attempts??'—'} · Fautes directes ${r.direct_faults??'—'}`:r.numeric_value??'—';
       return `<div class="historyItem"><strong>${app.escapeHtml(exercise?.name||'Exercice historique')}</strong><div>${app.escapeHtml(value)}</div>${r.note?`<div class="small">${app.escapeHtml(r.note)}</div>`:''}</div>`;
     }).join('');
     return `<section class="historyItem"><strong>${app.escapeHtml(app.formatDateShort(session.trained_on))} · ${app.escapeHtml(session.theme||session.label||'Entraînement')}</strong>${body||'<div class="small">Présent, sans résultat individuel enregistré.</div>'}</section>`;

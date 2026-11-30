@@ -41,5 +41,16 @@
     const h=[];for(let i=0;i<16;i++)h.push((b[i]+256).toString(16).slice(1));
     return `${h.slice(0,4).join('')}-${h.slice(4,6).join('')}-${h.slice(6,8).join('')}-${h.slice(8,10).join('')}-${h.slice(10,16).join('')}`;
   }
-  kc.utils=Object.freeze({escapeHtml,escapeAttr:escapeHtml,matchYoutubeId,parseMatchVideoTime,formatMatchVideoTime,newUuid});
+  function trainingCountsError(successes,attempts,directFaults){
+    const values=[successes,attempts,directFaults].map(value=>value==null||value===''?null:Number(value));
+    if(values.some(value=>value!==null&&(!Number.isInteger(value)||value<0||value>2147483647))){
+      return 'Saisis des nombres entiers positifs ou nuls.';
+    }
+    const [successCount,attemptCount,faultCount]=values;
+    if(faultCount!==null&&attemptCount!==null&&(successCount??0)+faultCount>attemptCount){
+      return 'Les réussites et les fautes directes ne peuvent pas dépasser les tentatives.';
+    }
+    return '';
+  }
+  kc.utils=Object.freeze({escapeHtml,escapeAttr:escapeHtml,matchYoutubeId,parseMatchVideoTime,formatMatchVideoTime,newUuid,trainingCountsError});
 })();

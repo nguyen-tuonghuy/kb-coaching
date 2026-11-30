@@ -18,6 +18,47 @@ function loadStatistics(){
   return app;
 }
 
+test('direct-fault totals and rates retain zero and exclude unknown or unusable denominators',()=>{
+  const app=loadStatistics();
+  app.statsMetric=(label,value,sub)=>`${label}=${value}\n${sub??''}`;
+  const values=[
+    {direct_faults:null,attempts:80,successes:20},
+    {direct_faults:0,attempts:2,successes:1},
+    {direct_faults:2,attempts:8,successes:4},
+    {direct_faults:3,attempts:0},
+    {direct_faults:1,attempts:null}
+  ];
+  assert.match(app.statsDirectFaultMetrics(values,'success_attempts'),/Total de fautes directes=6\nTaux de fautes directes=20 %/);
+  assert.match(app.statsDirectFaultMetrics(values,'success_attempts'),/Échantillon : 2 fautes \/ 10 tentatives/);
+  assert.match(app.statsDirectFaultMetrics(values.slice(0,1),'success_attempts'),/Total de fautes directes=—\nTaux de fautes directes=—/);
+  assert.match(app.statsDirectFaultMetrics(values.slice(1,2),'success_attempts'),/Total de fautes directes=0\nTaux de fautes directes=0 %/);
+  assert.equal(app.statsDirectFaultMetrics(values,'count'),'');
+  assert.equal(app.statsFormatAggregate(values,'success_attempts'),'28 % · 25/90');
+  assert.match(app.statsFormatSingle(values[1],'success_attempts'),/50 % · Fautes directes 0/);
+});
+
+test('direct-fault trend aggregates by session and breaks the line across an unknown rate',()=>{
+  const app=loadStatistics();
+  app.formatDateShort=date=>date;
+  app.statsState={sessionMap:{
+    a:{trained_on:'2026-10-01'},b:{trained_on:'2026-10-02'},c:{trained_on:'2026-10-03'},d:{trained_on:'2026-10-04'}
+  }};
+  const rows=[
+    {session_id:'a',attempts:4,direct_faults:0},{session_id:'b',attempts:90,direct_faults:null},
+    {session_id:'c',attempts:2,direct_faults:1},{session_id:'c',attempts:8,direct_faults:1},
+    {session_id:'d',attempts:10,direct_faults:4}
+  ];
+  const html=app.statsDirectFaultEvolution(rows,'success_attempts');
+  assert.match(html,/2026-10-01 · 0<\/title>/);
+  assert.doesNotMatch(html,/2026-10-02/);
+  assert.match(html,/2026-10-03 · 20<\/title>/);
+  assert.match(html,/2026-10-04 · 40<\/title>/);
+  assert.equal((html.match(/<polyline/g)||[]).length,1);
+  assert.equal((html.match(/<circle/g)||[]).length,3);
+  assert.equal(app.statsDirectFaultEvolution(rows.slice(0,2),'success_attempts'),'');
+  assert.equal(app.statsDirectFaultEvolution(rows,'count'),'');
+});
+
 test('the player dataset is authorized by the server and uses persistent aliases',()=>{
   assert.match(migration,/create table private\.training_stats_player_aliases/);
   assert.match(migration,/primary key \(group_id, player_id\)/);

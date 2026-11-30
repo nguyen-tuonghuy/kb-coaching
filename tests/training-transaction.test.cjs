@@ -1474,3 +1474,145 @@ test('issue 7 blocks transfers for attempts outside either group or after poll, 
     await assert.rejects(transfer(db,collection),{code:'55000'});
   }finally{await db.close()}
 });
+
+const directFaultsMigration=fs.readFileSync(path.join(migrationDir,'20261130131912_training_direct_faults.sql'),'utf8');
+
+async function installDirectFaults(db){
+  await installGroupTransfer(db);
+  await db.exec(groupTransferMigration);
+  await db.query("update exercises set measurement_type='success_attempts' where id=$1",[EX1]);
+  await db.exec(directFaultsMigration);
+  await asUser(db,U_COACH);
+}
+
+const countingExercise=(id,position)=>({id,kind:'manual_stat',exercise_id:EX1,collects_stats:true,position,stats_position:position});
+const countingResult=(occurrence,player,fields={})=>({occurrence_id:occurrence,exercise_id:EX1,player_id:player,
+  successes:4,attempts:8,...fields});
+
+test('direct faults stay nullable, support zero and corrections, and survive cached coach saves',async()=>{
+  const db=await makeDB();
+  try{
+    await installDirectFaults(db);
+    assert.deepEqual((await rows(db,'select direct_faults from training_results where session_id=$1',[S1])),
+      [{direct_faults:null},{direct_faults:null}]);
+    const exercises=[{exercise_id:EX1,position:1},{exercise_id:EX1,position:2}];
+    const occurrences=[countingExercise(O1,1),countingExercise(O2,2)];
+    const attendance=[{player_id:P_A,present:true}];
+    let saved;
+    const save=async(results,override={})=>{
+      const known=saved?{p_session_id:saved.session_id,p_lease_token:saved.lease_token,p_expected_version:saved.version}:null;
+      return one(db,'select * from save_training_session_with_attendance_choices($1,false)',[json({
+        p_editor_instance_id:INSTANCE_A,p_workspace_id:WS_A,p_group_id:G1,p_team_id:TEAM_A,
+        p_trained_on:'2026-11-01',p_exercises:exercises,p_occurrences:occurrences,p_attendance:attendance,
+        p_results:results,p_force:false,...known,...override
+      })]);
+    };
+    saved=await save([countingResult(O1,P_A,{direct_faults:0}),countingResult(O2,P_A,{direct_faults:3})]);
+    const official=()=>rows(db,'select id,occurrence_id,result_version,direct_faults,note from training_results where session_id=$1 order by occurrence_id',[saved.session_id]);
+    const [zero,other]=await official();
+    assert.equal(zero.direct_faults,0);
+    assert.equal(other.direct_faults,3);
+    const result=countingResult(O1,P_A,{expected_result_id:zero.id,expected_result_version:zero.result_version});
+    saved=await save([{...result,direct_faults:2}]);
+    const [updated]=await official();
+    assert.equal(updated.direct_faults,2);
+    assert.equal(updated.result_version,zero.result_version+1);
+    assert.equal((await save([{...result,note:'ancien'}],{p_expected_version:saved.version-1})).status,'conflict');
+    await assert.rejects(save([{...result,note:'ancien'}],{p_force:true}),{code:'40001'});
+    const current={...result,expected_result_version:updated.result_version};
+    await assert.rejects(save([{...current,direct_faults:5}]),{code:'23514'});
+    await assert.rejects(save([{...current,attempts:4}]),{code:'23514'});
+    await assert.rejects(save([{...current,delete_result:true}]),{code:'40001'});
+    saved=await save([{...current,note:'ancien client'}]);
+    const [cached,untouched]=await official();
+    assert.equal(cached.direct_faults,2);
+    assert.equal(cached.note,'ancien client');
+    assert.deepEqual(untouched,other);
+    saved=await save([{...current,expected_result_version:cached.result_version,direct_faults:null}]);
+    assert.equal((await official())[0].direct_faults,null);
+    await assert.rejects(saveRPC(db,{sessionId:saved.session_id,expected:saved.version,token:saved.lease_token}),{code:'55000'});
+
+    const staff=(await one(db,"select get_training_statistics_dataset($1,'staff') dataset",[G1])).dataset;
+    assert.ok(staff.results.some(row=>row.direct_faults===3));
+    assert.ok(staff.results.some(row=>row.direct_faults===null));
+    await asUser(db,U_NONE);
+    const dataset=(await one(db,"select get_training_statistics_dataset($1,'player') dataset",[G1])).dataset;
+    assert.ok(dataset.results.some(row=>row.direct_faults===3));
+    assert.doesNotMatch(JSON.stringify(dataset),new RegExp(P_A+'|'+P_B+'|Bob|ancien client|'+saved.session_id));
+    await assert.rejects(one(db,"select get_training_statistics_dataset($1,'staff')",[G1]),{code:'42501'});
+    await assert.rejects(one(db,"select get_training_statistics_dataset($1,'player')",[G2]),{code:'42501'});
+  }finally{await db.close()}
+});
+
+test('direct faults propagate through player corrections, retrieval, discrepancy and arbitration',async()=>{
+  const db=await makeDB();
+  try{
+    await installDirectFaults(db);
+    const options={
+      playerResults:true,trainedOn:'2026-11-01',
+      attendance:[{player_id:P_A,present:true},{player_id:P_B,present:true}],
+      exercises:[{exercise_id:EX1,position:1},{exercise_id:EX1,position:2}],
+      occurrences:[countingExercise(O1,1),countingExercise(O2,2)],
+    };
+    const saved=await saveG2(db,{...options,results:[
+      countingResult(O1,P_A,{direct_faults:0}),countingResult(O2,P_A,{direct_faults:1}),
+    ]});
+    const session=saved.session_id,token=saved.lease_token;
+    const rpc=async(name,params)=>(await one(db,`select public.${name}(${params.map((_,i)=>`$${i+1}`).join(',')}) value`,params)).value;
+    for(const occurrence of [O1,O2])await rpc('open_training_player_collection',[session,occurrence]);
+    const submit=(occurrence,request,version,faults)=>rpc('submit_my_training_result_with_direct_faults',[occurrence,4,8,null,null,request,version,faults]);
+    const tasks=()=>rows(db,'select occurrence_id,declaration_version,direct_faults from get_my_training_result_tasks($1) order by occurrence_id',[G1]);
+    await asUser(db,U_NONE);
+    const initial=await submit(O1,O1,null,0);
+    assert.deepEqual(await submit(O1,O1,null,0),initial);
+    assert.equal((await tasks())[0].direct_faults,0);
+    await assert.rejects(submit(O1,O2,initial.version,-1),{code:'23514'});
+    await assert.rejects(submit(O1,O2,initial.version,5),{code:'23514'});
+    const corrected=await submit(O1,O2,initial.version,2);
+    assert.equal((await submit(O1,O3,initial.version,3)).status,'conflict');
+    const cached=await rpc('submit_my_training_result',[O1,4,8,null,'ancien',O3,corrected.version]);
+    assert.equal((await tasks())[0].direct_faults,2);
+    await submit(O2,O_SRC,null,3);
+    await assert.rejects(rpc('retrieve_training_player_results',[session,O1,O1,INSTANCE_A,token]),{code:'42501'});
+    assert.deepEqual(await rows(db,'select * from get_my_training_result_tasks($1)',[G2]),[]);
+    await asUser(db,U_OTHER);
+    const other=await submit(O1,O1,null,0);
+    assert.equal((await tasks())[0].direct_faults,0);
+
+    await asUser(db,U_COACH);
+    const retrieve=occurrence=>rpc('retrieve_training_player_results',[session,occurrence,O_NEW,INSTANCE_A,token]);
+    const details=()=>rows(db,'select * from get_training_player_collection_details($1) order by occurrence_id,player_id',[session]);
+    for(const occurrence of [O1,O2])assert.equal((await retrieve(occurrence)).discrepancy_count,1);
+    assert.equal((await retrieve(O1)).discrepancy_count,1);
+    const [pending,integrated,second]=await details();
+    assert.deepEqual([pending.resolution_state,pending.coach_direct_faults,pending.player_direct_faults],['pending',0,2]);
+    assert.deepEqual([integrated.resolution_state,integrated.coach_direct_faults],['integrated',0]);
+    assert.deepEqual([second.resolution_state,second.coach_direct_faults,second.player_direct_faults],['pending',1,3]);
+    await asUser(db,U_NONE);
+    assert.deepEqual(await submit(O1,O3,corrected.version,2),
+      {...cached,version:pending.declaration_version},'known request still replays after lock without writing');
+    await assert.rejects(submit(O1,O_NEW,cached.version,1),{code:'55000'});
+    await assert.rejects(rows(db,'select * from get_training_player_collection_details($1)',[session]),{code:'42501'});
+    await assert.rejects(rows(db,'select direct_faults from training_player_declarations'),{code:'42501'});
+    await asUser(db,U_COACH);
+    const args=(row,choice,version=row.result_version)=>[row.declaration_id,choice,row.result_id,version,INSTANCE_A,token];
+    const arbitrate=(row,choice,version)=>rpc('arbitrate_training_player_result_with_direct_faults',args(row,choice,version));
+    await assert.rejects(rpc('arbitrate_training_player_result',args(pending,'player')),{code:'22023'});
+    assert.equal((await arbitrate(pending,'player',pending.result_version+1)).status,'conflict');
+    assert.equal((await arbitrate(pending,'player')).status,'saved');
+    assert.equal((await arbitrate(second,'coach')).status,'saved');
+    assert.equal((await arbitrate(second,'player')).status,'resolved');
+    const [keptPlayer,...untouched]=await details();
+    const keptCoach=untouched.find(row=>row.declaration_id===second.declaration_id);
+    const version=(await one(db,'select version from training_sessions where id=$1',[session])).version;
+    assert.equal(keptPlayer.coach_direct_faults,2);
+    assert.equal(keptCoach.coach_direct_faults,1);
+    await saveG2(db,{...options,sessionId:session,expected:version,token,results:[
+      countingResult(O1,P_A,{direct_faults:1,expected_result_id:keptPlayer.result_id,expected_result_version:keptPlayer.result_version}),
+    ]});
+    const amended=await details();
+    assert.equal(amended[0].coach_direct_faults,1);
+    assert.deepEqual(amended.slice(1),untouched);
+    assert.ok(other.id);
+  }finally{await db.close()}
+});

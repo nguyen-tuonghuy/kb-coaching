@@ -39,7 +39,7 @@ function installMock({staff,populated=false,attendance=null}){
       training_sessions:[{id:'s1',trained_on:'2026-10-03',label:'Séance test',group_id:'test-group',group:{name:'Groupe test'}}],
       training_attendance:[{session_id:'s1',player_id:'p1',present:true}],
       training_session_exercises:[{session_id:'s1',exercise_id:'ex1',exercise:{id:'ex1',name:'Précision',category_id:'c1',measurement_type:'success_attempts'}}],
-      training_results:[{session_id:'s1',exercise_id:'ex1',player_id:'p1',successes:7,attempts:10,note:'Note test'}]
+      training_results:[{session_id:'s1',exercise_id:'ex1',player_id:'p1',successes:7,attempts:10,direct_faults:0,note:'Note test'}]
     });
     const rpcs={get_my_player_access:[],get_player_message_notifications:[],get_my_video_notifications:[],is_app_admin:false,
       get_player_group_invite:{group_name:'Groupe test',players:[{player_id:'test-player',player_name:'Lucas',linked:false}]},
@@ -127,9 +127,10 @@ for(const [name,width] of [['index',390],['training',390],['index',820],['index'
       const task={occurrence_id:'occ-1',session_id:'s1',trained_on:'2026-10-03',exercise_name:'Précision',measurement_type:'success_attempts',collection_state:'open'};
       app.db.rpc=async(name,args)=>{
         if(name==='get_my_training_result_tasks')return {data:[{...task}],error:null};
-        if(name==='submit_my_training_result'){
+        if(name==='submit_my_training_result_with_direct_faults'){
           window.resultSubmitted=args;
-          Object.assign(task,{successes:args.p_successes,attempts:args.p_attempts,note:args.p_note,declaration_id:'d1',declaration_version:1});
+          Object.assign(task,{successes:args.p_successes,attempts:args.p_attempts,direct_faults:args.p_direct_faults,
+            note:args.p_note,declaration_id:'d1',declaration_version:(task.declaration_version??0)+1});
           return {data:{state:'saved'},error:null};
         }
         return rpc(name,args);
@@ -144,6 +145,11 @@ for(const [name,width] of [['index',390],['training',390],['index',820],['index'
     const result=page.locator('#playerTrainingResults');
     await result.locator('[data-player-result-successes]').fill('7');
     await result.locator('[data-player-result-attempts]').fill('10');
+    await result.getByLabel('Fautes directes').fill('4');
+    await result.getByRole('button',{name:'Enregistrer mes résultats'}).click();
+    await result.getByText(/ne peuvent pas dépasser les tentatives/).waitFor();
+    assert.equal(await page.evaluate(()=>window.resultSubmitted),undefined);
+    await result.getByLabel('Fautes directes').fill('0');
     await result.locator('[data-player-result-note]').fill('Sur téléphone');
     await result.getByRole('button',{name:'Enregistrer mes résultats'}).click();
     await result.getByText(/Résultats enregistrés/).waitFor();
@@ -151,12 +157,20 @@ for(const [name,width] of [['index',390],['training',390],['index',820],['index'
     assert.equal(submitted.p_occurrence_id,'occ-1');
     assert.equal(submitted.p_successes,7);
     assert.equal(submitted.p_attempts,10);
+    assert.equal(submitted.p_direct_faults,0);
     assert.equal(submitted.p_note,'Sur téléphone');
     assert.equal(Object.hasOwn(submitted,'p_player_id'),false);
+    await result.getByLabel('Fautes directes').fill('2');
+    await result.getByRole('button',{name:'Enregistrer mes résultats'}).click();
+    await result.getByText(/Résultats enregistrés/).waitFor();
+    assert.equal(await page.evaluate(()=>window.resultSubmitted.p_direct_faults),2);
+    assert.equal(await page.evaluate(()=>window.resultSubmitted.p_expected_version),1);
     await page.evaluate(()=>window.lockTrainingResult());
     await result.getByText('Déclaration verrouillée en lecture seule.').waitFor();
     assert.equal(await result.locator('[data-player-result-successes]').isDisabled(),true);
     assert.equal(await result.locator('[data-player-result-successes]').inputValue(),'7');
+    assert.equal(await result.getByLabel('Fautes directes').inputValue(),'2');
+    assert.equal(await result.getByLabel('Fautes directes').isDisabled(),true);
     assert.equal(await result.getByRole('button',{name:'Enregistrer mes résultats'}).count(),0);
     assert.deepEqual(await page.evaluate(()=>[innerWidth,document.documentElement.scrollWidth>innerWidth]),[width,false]);
     assert.deepEqual(errors,[]);
@@ -242,6 +256,37 @@ for(const name of ['index','training']){
     assert.equal(await page.locator('#categoryList .trainingCard').count(),3);
     await page.evaluate(()=>window.KinballCoach.app.openStatsModule());
     await page.locator('#statsHome').waitFor({state:'visible'});
+    await page.waitForFunction(()=>Object.hasOwn(window.KinballCoach.app.statsState.exerciseMap,'ex1'));
+    await page.evaluate(()=>{
+      const app=window.KinballCoach.app;
+      app.$('#statsExercise').value='ex1';
+      app.switchStatsTab('exercise');
+    });
+    assert.match(await page.locator('#statsExerciseMetrics').textContent(),/Total de fautes directes0.*Taux de fautes directes0 %/);
+    await page.evaluate(()=>{
+      const app=window.KinballCoach.app;
+      app.$('#statsPlayer').value='p1';
+      app.populateStatsPlayerExercises();
+      app.$('#statsPlayerExercise').value='ex1';
+      app.switchStatsTab('player');
+    });
+    assert.match(await page.locator('#statsPlayerExerciseSummary').textContent(),/Total de fautes directes0.*Taux de fautes directes0 %/);
+    await page.evaluate(()=>{
+      const app=window.KinballCoach.app;
+      for(const [id,date,faults] of [['s2','2026-10-04',null],['s3','2026-10-05',2]]){
+        app.statsState.sessionMap[id]={id,trained_on:date};
+        app.statsState.sessionExercises.push({session_id:id,exercise_id:'ex1'});
+        app.statsState.results.push({session_id:id,exercise_id:'ex1',player_id:'p1',successes:6,attempts:10,direct_faults:faults});
+      }
+      app.renderStatsPlayer();
+      app.renderStatsExercise();
+    });
+    for(const section of ['#statsPlayerEvolution','#statsExerciseEvolution']){
+      const chart=page.locator(`${section} svg[aria-label="Évolution du taux de fautes directes"]`);
+      assert.equal(await chart.locator('circle').count(),2);
+      assert.equal(await chart.locator('polyline').count(),0);
+    }
+    assert.match(await page.locator('#statsPlayerExerciseSummary').textContent(),/Échantillon : 2 fautes \/ 20 tentatives/);
     await page.evaluate(()=>window.KinballCoach.app.openPlayerPortal([{group_id:'test-group',group_name:'Groupe test',player_id:'p1',player_name:'Alice',stats_access:'group'}]));
     await page.locator('#playerPortal').waitFor({state:'visible'});
     assert.match(await page.locator('#playerPortalHomeTitle').textContent(),/Alice/);
@@ -270,6 +315,11 @@ for(const width of [1440,820,390]){
     assert.equal(await page.locator('.trainingPlanBlock').count(),1);
     assert.equal(await page.locator('.trainingDraftCard').count(),1);
     assert.match(await page.locator('#trainingExerciseCards').textContent(),/Défendre/);
+    await page.locator('.trainingExerciseHeader h3').click();
+    const faults=page.getByLabel('Fautes directes').first();
+    assert.equal(await faults.isVisible(),true);
+    assert.equal(await faults.getAttribute('min'),'0');
+    assert.equal(await faults.evaluate(el=>getComputedStyle(el.closest('.trainingCountGrid')).gridTemplateColumns.split(' ').length),width<=520?1:3);
     await page.locator('#trainingNotes').fill(Array.from({length:40},(_,i)=>`Ligne ${i} : notes longues de séance.`).join('\n'));
     await page.waitForFunction(()=>{
       const el=document.querySelector('#trainingNotes');return el.clientHeight>=el.scrollHeight-2;
@@ -285,6 +335,7 @@ for(const width of [1440,820,390]){
     await page.evaluate(()=>window.KinballCoach.app.openTrainingHistory());
     await page.locator('#historyPlayer').selectOption('p1');
     await page.waitForFunction(()=>document.querySelector('#historyResults').textContent.includes('7 / 10'));
+    assert.match(await page.locator('#historyResults').textContent(),/Fautes directes 0/);
     assert.match(await page.locator('#historySummary').textContent(),/Alice · 1 présence · 1 résultat/);
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);
     assert.deepEqual(ui.errors,[]);
