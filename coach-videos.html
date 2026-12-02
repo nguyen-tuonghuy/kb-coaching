@@ -44,12 +44,30 @@
       <button id="refreshBtn">↻ Actualiser</button>
     </div>
 
+    <section id="driveSetup" class="hidden" aria-labelledby="driveSetupTitle">
+      <h2 id="driveSetupTitle">Dossiers vidéo Google Drive</h2>
+      <p class="small" id="driveRootState"></p>
+      <form class="toolbar hidden" id="driveRootForm">
+        <div class="field"><label for="driveRootInput">Identifiant ou lien du dossier racine</label>
+          <input id="driveRootInput" maxlength="400" autocomplete="off" required></div>
+        <button type="submit">Enregistrer le dossier racine</button>
+      </form>
+      <form class="toolbar hidden" id="driveAssociationForm">
+        <div class="field"><label for="driveAssociationInput" id="driveAssociationLabel">Dossier historique</label>
+          <input id="driveAssociationInput" maxlength="400" autocomplete="off" required></div>
+        <button type="submit">Associer le dossier</button>
+        <button type="button" class="ghost" id="cancelDriveAssociation">Annuler</button>
+      </form>
+      <p class="small" id="driveSetupStatus" role="status" aria-live="polite"></p>
+    </section>
+
     <div id="summary" class="summary"></div>
     <div id="status" class="small"></div>
     <section id="playerGrid" class="grid"><div class="empty">Chargement…</div></section>
   </main>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script defer src="js/video-drive.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
 const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
@@ -57,7 +75,17 @@ const db=window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY);
 const $=s=>document.querySelector(s);
 const esc=v=>String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const params=new URLSearchParams(location.search);
-let groups=[],currentGroup='',rows=[];
+let groups=[],currentGroup='',rows=[],loadVersion=0;
+let driveSetup;
+document.addEventListener('DOMContentLoaded',()=>{
+  if(!window.KinballVideoDrive){
+    $('#driveSetup').classList.remove('hidden');
+    $('#driveSetupStatus').textContent='La configuration des dossiers vidéo n’a pas pu être chargée.';
+    return;
+  }
+  driveSetup=window.KinballVideoDrive.bindCoachSetup({db,onChange:render,getGroupName:()=>groups.find(g=>g.id===currentGroup)?.name||''});
+  if(currentGroup)void driveSetup.load(currentGroup);
+},{once:true});
 
 function fmtDate(v){
   if(!v)return'';
@@ -86,14 +114,25 @@ function render(){
     return `<article class="card ${u?'unread':''}">
       <div class="cardHead"><div><h3>${esc(r.player_name)}</h3><div class="small">${n} vidéo${n>1?'s':''}</div></div>${u?`<span class="badge unread">${u} nouvelle${u>1?'s':''}</span>`:'<span class="badge">À jour</span>'}</div>
       ${latest}
-      <div class="actions"><a class="button" href="${href}">Voir les vidéos</a></div>
+      ${driveSetup?.playerStatus(r.player_id)||""}
+      <div class="actions"><a class="button" href="${href}">Voir les vidéos</a>${driveSetup?.canAssociate(r.player_id)
+        ?`<button class="ghost" type="button" data-associate="${esc(r.player_id)}">Associer un dossier</button>`:""}</div>
     </article>`;
   }).join('');
 }
+$('#playerGrid').addEventListener('click',event=>{
+  const button=event.target.closest('[data-associate]');
+  const row=rows.find(item=>item.player_id===button?.dataset.associate);
+  if(row)driveSetup?.showAssociation(row);
+});
 async function loadDashboard(){
-  if(!currentGroup){rows=[];render();return}
+  const version=++loadVersion,group=currentGroup;
+  rows=[];render();
+  if(!group)return;
+  void driveSetup?.load(group);
   setStatus('Chargement…');
-  const {data,error}=await db.rpc('get_coach_video_dashboard',{p_group_id:currentGroup});
+  const {data,error}=await db.rpc('get_coach_video_dashboard',{p_group_id:group});
+  if(version!==loadVersion)return;
   if(error){setStatus(error.message||String(error),true);return}
   rows=data||[];render();setStatus('');
 }
