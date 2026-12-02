@@ -116,14 +116,16 @@ function render(){
       ${latest}
       ${driveSetup?.playerStatus(r.player_id)||""}
       <div class="actions"><a class="button" href="${href}">Voir les vidéos</a>${driveSetup?.canAssociate(r.player_id)
-        ?`<button class="ghost" type="button" data-associate="${esc(r.player_id)}">Associer un dossier</button>`:""}</div>
+        ?`<button class="ghost" type="button" data-associate="${esc(r.player_id)}">Associer un dossier</button>`:""}${driveSetup?.canReset(r.player_id)
+        ?`<button class="ghost" type="button" data-reset-reservation="${esc(r.player_id)}">Réinitialiser la réservation</button>`:""}</div>
     </article>`;
   }).join('');
 }
 $('#playerGrid').addEventListener('click',event=>{
-  const button=event.target.closest('[data-associate]');
-  const row=rows.find(item=>item.player_id===button?.dataset.associate);
-  if(row)driveSetup?.showAssociation(row);
+  const button=event.target.closest('[data-associate],[data-reset-reservation]');
+  const row=rows.find(item=>item.player_id===(button?.dataset.associate||button?.dataset.resetReservation));
+  if(row&&button.dataset.resetReservation)driveSetup?.resetReservation(row,button);
+  else if(row)driveSetup?.showAssociation(row);
 });
 async function loadDashboard(){
   const version=++loadVersion,group=currentGroup;

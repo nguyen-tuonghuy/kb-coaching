@@ -139,42 +139,68 @@ async function getFolder(token: string, id: string, code: ErrorCode, writable = 
   return file;
 }
 
-async function registeredFolders(admin: Client, ids: string[], allowRootFor?: string) {
-  const [roots,reservations,links] = await Promise.all([
-    admin.from("coaching_group_drive_roots").select("folder_id,group_id").in("folder_id",ids),
-    admin.from("coaching_player_drive_setup").select("folder_id").in("folder_id",ids),
-    admin.from("coaching_player_drive_links").select("drive_folder_id").in("drive_folder_id",ids),
-  ]);
-  const error = roots.error ?? reservations.error ?? links.error;
-  if (error) databaseError(error,"video_error");
-  return new Set<string>([
-    ...(roots.data ?? []).filter(root => root.group_id !== allowRootFor).map(root => root.folder_id),
-    ...(reservations.data ?? []).map(row => row.folder_id),
-    ...(links.data ?? []).map(row => row.drive_folder_id),
-  ]);
-}
-
 async function unassignedSubfolders(admin: Client, folders: DriveFile[]) {
   const available: DriveFile[] = [];
   for (let i=0; i<folders.length; i+=50) {
     const batch = folders.slice(i,i+50);
-    const registered = await registeredFolders(admin,batch.map(folder => folder.id));
+    // Use one MVCC snapshot: a reservation can become a link or retired ID between requests.
+    const topology = await readTopology(admin,batch.map(folder => folder.id));
+    const registered = new Set(topology.folders.map(folder => folder.folder_id));
     available.push(...batch.filter(folder => !registered.has(folder.id)));
   }
   return available;
 }
 
-async function validateRootAncestors(admin: Client, token: string, folder: DriveFile, group: string) {
-  const pending = [...(folder.parents ?? [])];
-  const seen = new Set<string>();
-  while (pending.length) {
-    const id = pending.pop()!;
-    if (seen.has(id)) continue;
-    seen.add(id);
-    if ((await registeredFolders(admin,[id],group)).has(id)) fail("invalid_folder");
-    const parent = await getDriveFile(token,id,"id,parents,trashed","invalid_folder",true);
-    if (parent?.trashed) fail("invalid_folder");
-    pending.push(...(parent?.parents ?? []));
+type Boundary = {folder_id: string; group_id: string; kind: "root" | "individual" | "retired"; parent_id: string | null};
+type Topology = {version: string; folders: Boundary[]};
+
+async function readTopology(admin: Client, ids: string[] | null = null): Promise<Topology> {
+  const {data,error} = await admin.rpc("get_video_drive_topology",{p_folder_ids:ids});
+  if (error || !data) databaseError(error ?? {},"setup_failed");
+  return data;
+}
+
+async function validateTopology(token: string, topology: Topology, candidate: DriveFile, group: string, kind: "root" | "individual", newId = false) {
+  const cache = new Map<string,Promise<DriveFile | null>>([[candidate.id,Promise.resolve(candidate)]]);
+  const read = (id: string) => {
+    if (!cache.has(id)) cache.set(id,getDriveFile(token,id,"id,parents,trashed","invalid_folder",true));
+    return cache.get(id)!;
+  };
+  async function ancestors(parents: string[]) {
+    const pending = [...parents];
+    const seen = new Set<string>();
+    while (pending.length) {
+      const id = pending.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const parent = await read(id);
+      // An inaccessible intermediate parent hides the rest of the lineage.
+      if (!parent || parent.trashed) fail("invalid_folder");
+      pending.push(...(parent.parents ?? []));
+    }
+    return seen;
+  }
+
+  const above = await ancestors(candidate.parents ?? []);
+  const incompatible = topology.folders.filter(other =>
+    other.group_id !== group || kind === "individual" || other.kind !== "root");
+  for (const other of incompatible) {
+    if (other.folder_id === candidate.id) continue; // SQL checks exact-ID collisions under the lock.
+    if (above.has(other.folder_id) && !(other.group_id === group && other.kind === "root")) fail("invalid_folder");
+  }
+  if (newId) return;
+  for (let i=0; i<incompatible.length; i+=8) {
+    await Promise.all(incompatible.slice(i,i+8).map(async other => {
+      if (other.folder_id === candidate.id ||
+          (kind === "root" && other.group_id === group && other.kind !== "root")) return;
+      const folder = await read(other.folder_id);
+      if (folder?.trashed || (!folder && other.kind === "retired")) return;
+      if (!folder && !other.parent_id) fail("invalid_folder");
+      // A pending reservation may only exist in SQL. Its known parent still bounds it.
+      const parents = folder ? folder.parents ?? [] : [other.parent_id!];
+      if (parents.includes(candidate.id)) fail("invalid_folder");
+      if ((await ancestors(parents)).has(candidate.id)) fail("invalid_folder");
+    }));
   }
 }
 
@@ -230,9 +256,9 @@ async function rootId(admin: Client, group: string): Promise<string | null> {
 }
 
 function driveSetup(admin: Client, actor: string, group: string) {
-  return async (action: string, player: string | null, folder: string | null, parent: string | null = null, issue: string | null = null) => {
+  return async (action: string, player: string | null, folder: string | null, parent: string | null = null, issue: string | null = null, version: string | null = null) => {
     const {data,error} = await admin.rpc("write_player_video_drive_setup",{
-      p_action:action,p_actor:actor,p_group_id:group,p_player_id:player,p_folder_id:folder,p_parent_id:parent,p_issue:issue,
+      p_action:action,p_actor:actor,p_group_id:group,p_player_id:player,p_folder_id:folder,p_parent_id:parent,p_issue:issue,p_topology_version:version,
     });
     if (error) databaseError(error,"setup_failed");
     return data;
@@ -293,8 +319,10 @@ async function prepareFolder(admin: Client, actor: string, group: string, player
       }
     }
 
+    const topology = await readTopology(admin);
     const reservedId = await newDriveId(token,"folder_create_failed");
-    const result = await write("reserve",playerId,reservedId,parent);
+    await validateTopology(token,topology,{...root,id:reservedId,parents:[root.id]},group,"individual",true);
+    const result = await write("reserve",playerId,reservedId,parent,null,topology.version);
     if (result.linked) return {folder:await getFolder(token,result.linked,"folder_unavailable",true),token};
     reservation = result as Reservation;
     checkedParent = checkedParent && parent === reservation.parent_id;
@@ -306,6 +334,8 @@ async function prepareFolder(admin: Client, actor: string, group: string, player
   let folder = await getDriveFile(token,id,fields,"folder_create_failed",true);
   if (!folder) {
     if (!checkedParent) await verifiedFolder(token,parent,"root_unavailable",true,() => write("issue",playerId,null,parent,"root_unavailable"));
+    const started = await write("begin_create",playerId,id,parent);
+    if (started.linked) return {folder:await getFolder(token,id,"folder_unavailable",true),token};
     const response = await driveFetch(token,driveApi+"/files?supportsAllDrives=true&fields="+encodeURIComponent(fields),{
       method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify({id,name:reservation.folder_name,mimeType:folderType,parents:[parent],appProperties:properties}),
@@ -376,29 +406,51 @@ Deno.serve(async (req: Request) => {
     const admin = createClient(url,Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
     const write = driveSetup(admin,user.id,group);
 
-    if (action === "set_group_root" || action === "associate_folder") {
+    if (action === "set_group_root" || action === "associate_folder" || action === "reset_reservation") {
       const {data:setup,error} = await db.rpc("get_group_video_drive_setup",{p_group_id:group});
       if (error) databaseError(error,"setup_failed");
       if (!setup?.can_manage) fail("forbidden");
+      const topology = await readTopology(admin);
+      if (action === "reset_reservation") {
+        const player = String(payload.player_id || "").toLowerCase();
+        if (!uuid.test(player)) fail("invalid_request");
+        const row = await config(db,group,player);
+        if (row.drive_folder_id) fail("folder_conflict");
+        const {data:reservation,error:readError} = await admin.from("coaching_player_drive_setup")
+          .select("folder_id,parent_id").eq("group_id",group).eq("player_id",player).maybeSingle();
+        if (readError) databaseError(readError,"setup_failed");
+        const replacement = await rootId(admin,group);
+        if (!reservation?.folder_id || !replacement || reservation.parent_id===replacement) fail("folder_conflict");
+        const token = await googleToken();
+        await getFolder(token,replacement,"root_unavailable",true);
+        const previous = await getDriveFile(token,reservation.parent_id,"id,trashed","root_unavailable",true);
+        if (previous && !previous.trashed) fail("folder_conflict");
+        const folder = await getDriveFile(token,reservation.folder_id,"id,trashed","folder_unavailable",true);
+        if (folder && !folder.trashed) fail("folder_conflict");
+        await write("reset",player,reservation.folder_id,reservation.parent_id,null,topology.version);
+        return json({ok:true});
+      }
       const id = typeof payload.folder_id === "string" ? payload.folder_id.trim() : "";
       if (!driveId.test(id)) fail("invalid_folder");
       if (action === "set_group_root") {
         const token = await googleToken();
         const folder = await getFolder(token,id,"invalid_folder",true);
         if (folder.appProperties?.kinballGroup || folder.appProperties?.kinballPlayer) fail("invalid_folder");
-        await validateRootAncestors(admin,token,folder,group);
-        await write("root",null,id);
+        await validateTopology(token,topology,folder,group,"root");
+        await write("root",null,id,null,null,topology.version);
       } else {
         const player = String(payload.player_id || "").toLowerCase();
         if (!uuid.test(player)) fail("invalid_request");
         const row = await config(db,group,player);
         if (row.drive_folder_id) fail("folder_conflict");
         if (!setup.root_id) fail("root_missing");
-        const folder = await getFolder(await googleToken(),id,"invalid_folder",true);
+        const token = await googleToken();
+        const folder = await getFolder(token,id,"invalid_folder",true);
         if (!folder.parents?.includes(setup.root_id)) fail("invalid_folder");
         const tags = folder.appProperties;
         if ((tags?.kinballGroup || tags?.kinballPlayer) && (tags.kinballGroup !== group || tags.kinballPlayer !== player)) fail("invalid_folder");
-        await write("manual",player,id,setup.root_id);
+        await validateTopology(token,topology,folder,group,"individual");
+        await write("manual",player,id,setup.root_id,null,topology.version);
       }
       return json({ok:true});
     }
@@ -482,15 +534,14 @@ Deno.serve(async (req: Request) => {
       },{onConflict:"drive_file_id",ignoreDuplicates:true});
       if (insertError) databaseError(insertError,"finalize_failed");
       const scoped = () => admin.from("coaching_player_videos");
-      const {data:existing,error:readError} = await scoped().select("id,uploaded_by").eq("drive_file_id",file.id)
+      const {data:existing,error:readError} = await scoped().select("id,uploaded_by,title,player_comment").eq("drive_file_id",file.id)
         .eq("group_id",group).eq("player_id",row.player_id).maybeSingle();
       if (readError) databaseError(readError,"finalize_failed");
       if (!existing) fail("folder_conflict");
-      if (!existing.uploaded_by || !ticket) {
-        let update = scoped().update({title:title||null,player_comment:comment||null,uploaded_by:user.id,status:"new"})
-          .eq("id",existing.id).eq("group_id",group).eq("player_id",row.player_id);
-        if (ticket) update = update.is("uploaded_by",null);
-        const {error:updateError} = await update;
+      if (!existing.uploaded_by) {
+        // Only a row discovered by Drive sync can be completed. The predicate also fences concurrent replays.
+        const {error:updateError} = await scoped().update({title:existing.title ?? (title||null),player_comment:existing.player_comment ?? (comment||null),uploaded_by:user.id})
+          .eq("id",existing.id).eq("group_id",group).eq("player_id",row.player_id).is("uploaded_by",null);
         if (updateError) databaseError(updateError,"finalize_failed");
       }
       return json({ok:true,video_id:existing.id,drive_file_id:file.id,name:file.name});

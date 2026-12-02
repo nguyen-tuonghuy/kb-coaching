@@ -190,7 +190,7 @@
         const {data,error} = await db.rpc('get_group_video_drive_setup',{p_group_id:groupId});
         if (error) throw error;
         if (currentVersion !== version) return;
-        state = {...data, players:new Map(data.players.map(row=>[row.player_id,row.state]))};
+        state = {...data, players:new Map(data.players.map(row=>[row.player_id,row]))};
         rootInput.value = data.root_id || '';
         render();
       } catch {
@@ -199,8 +199,7 @@
         }
       }
     }
-    async function save(form,body,message) {
-      const button = form.querySelector('button[type="submit"]');
+    async function save(button,body,message) {
       if (button.disabled) return;
       button.disabled = true;
       const scope = group;
@@ -220,7 +219,7 @@
       event.preventDefault();
       if (!state?.can_manage) return;
       try {
-        void save(rootForm,{action:'set_group_root',folder_id:folderId(rootInput.value)},'Dossier racine enregistré.');
+        void save(rootForm.querySelector('button[type="submit"]'),{action:'set_group_root',folder_id:folderId(rootInput.value)},'Dossier racine enregistré.');
       } catch (error) { status.textContent = error.message; }
     };
     association.onsubmit = event => {
@@ -229,7 +228,7 @@
       try {
         const id = folderId(associationInput.value);
         if (!confirm(`Associer le dossier ${id} à ${selection.player_name} dans le groupe ${getGroupName()} ?`)) return;
-        void save(association,{action:'associate_folder',folder_id:id,player_id:selection.player_id},'Dossier individuel associé.');
+        void save(association.querySelector('button[type="submit"]'),{action:'associate_folder',folder_id:id,player_id:selection.player_id},'Dossier individuel associé.');
       } catch (error) { status.textContent = error.message; }
     };
     document.getElementById('cancelDriveAssociation').onclick = () => {
@@ -242,7 +241,7 @@
     return {
       load,
       canAssociate(player) {
-        const value = state?.players.get(player);
+        const value = state?.players.get(player)?.state;
         return state?.can_manage && state.root_configured && ['pending','legacy_folder','root_unavailable'].includes(value);
       },
       playerStatus(player) {
@@ -254,8 +253,16 @@
           root_unavailable:'Intervention requise · dossier racine inaccessible',
           folder_unavailable:'Intervention requise · dossier individuel inaccessible',
         };
-        const label = labels[state?.players.get(player)];
+        const label = labels[state?.players.get(player)?.state];
         return label ? `<div class="small">${label}</div>` : '';
+      },
+      canReset(player) {
+        return Boolean(state?.can_manage && state.players.get(player)?.can_reset);
+      },
+      resetReservation(row,button) {
+        if (!this.canReset(row.player_id)) return;
+        if (!confirm(`Réinitialiser la réservation de ${row.player_name} dans le groupe ${getGroupName()} ? Confirme que son ancienne racine Drive est définitivement inaccessible.`)) return;
+        void save(button,{action:'reset_reservation',player_id:row.player_id},'Réservation réinitialisée. Le joueur peut relancer son envoi.');
       },
       showAssociation(row) {
         if (!this.canAssociate(row.player_id)) return;

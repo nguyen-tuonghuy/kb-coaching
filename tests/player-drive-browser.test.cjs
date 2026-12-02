@@ -11,10 +11,10 @@ let browser;
 before(async()=>{browser=await chromium.launch({executablePath:process.env.CHROME_BIN||'/usr/bin/google-chrome',headless:true})});
 after(async()=>{await browser?.close()});
 
-function installMock({coach,owner,drive}) {
+function installMock({coach,owner,drive,blocked}) {
   const calls = window.videoCalls = [];
   let rootId = 'syntheticRootId001', linked = false, finalizeAttempts = 0;
-  let init;
+  let init, blockedReservation=blocked;
   window.releaseVideoInit = () => init?.();
   const response = (code,message,status=409) => ({
     data:null,error:{message:'Edge Function returned a non-2xx status code',
@@ -31,7 +31,7 @@ function installMock({coach,owner,drive}) {
         get_player_videos:[],
         get_coach_video_dashboard:[{player_id:'p1',player_name:'Alex',total_videos:0}],
         get_group_video_drive_setup:{can_manage:owner,root_configured:true,root_id:owner?rootId:null,
-          players:[{player_id:'p1',state:linked?'associated':'legacy_folder'}]},
+          players:[{player_id:'p1',state:linked?'associated':blockedReservation?'root_unavailable':'legacy_folder',can_reset:owner&&blockedReservation}]},
       };
       if(!Object.hasOwn(routes,name))throw new Error('RPC inattendue '+name);
       return {data:routes[name]};
@@ -49,6 +49,7 @@ function installMock({coach,owner,drive}) {
       }
       if(body.action==='sync')return response('legacy_folder','Ce dossier historique doit être vérifié.');
       if(coach && body.action==='set_group_root'){rootId=body.folder_id;return {data:{ok:true}};}
+      if(coach && body.action==='reset_reservation'){blockedReservation=false;return {data:{ok:true}};}
       if(coach && body.action==='associate_folder'){linked=true;return {data:{ok:true}};}
       throw new Error('Action inattendue '+body.action);
     }},
@@ -56,10 +57,10 @@ function installMock({coach,owner,drive}) {
   window.supabase={createClient:()=>client};
 }
 
-async function open(t,{width,coach=false,owner=false}) {
+async function open(t,{width,coach=false,owner=false,blocked=false}) {
   const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block'});
   t.after(()=>context.close());
-  await context.addInitScript(installMock,{coach,owner,drive});
+  await context.addInitScript(installMock,{coach,owner,drive,blocked});
   const page=await context.newPage();
   const errors=[], transfers=[];
   page.on('pageerror',error=>errors.push(error.message));
@@ -143,5 +144,19 @@ test('a coach without ownership can inspect statuses but cannot submit setup cha
   await page.getByText('Intervention requise · dossier historique à vérifier',{exact:true}).waitFor();
   assert.equal(await page.locator('#driveRootForm').isVisible(),false);
   assert.equal(await page.getByRole('button',{name:'Associer un dossier',exact:true}).count(),0);
+  assert.deepEqual(errors,[]);
+});
+
+test('the owner can confirm a reservation reset from the mobile dashboard',async t=>{
+  const {page,errors}=await open(t,{width:390,coach:true,owner:true,blocked:true});
+  const reset=page.getByRole('button',{name:'Réinitialiser la réservation'});
+  await reset.waitFor();
+  page.once('dialog',dialog=>dialog.dismiss());
+  await reset.click();
+  assert.equal(await page.evaluate(()=>videoCalls.some(c=>c.action==='reset_reservation')),false);
+  page.once('dialog',dialog=>dialog.accept());
+  await reset.click();
+  await page.getByText('Réservation réinitialisée. Le joueur peut relancer son envoi.').waitFor();
+  assert.equal(await reset.count(),0);
   assert.deepEqual(errors,[]);
 });
