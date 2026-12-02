@@ -737,6 +737,8 @@ document.querySelector('a.backNav[href="index.html"]')?.addEventListener('click'
   try{
     $('#newSessionDate').value=today();setCloud('Connexion…',null);
     const {data:{session}}=await db.auth.getSession();if(!session?.user){location.href='index.html';return}state.user=session.user;
+    if(window.KinballWebPush)void window.KinballWebPush.reconcile(session.user.id,db);
+    else window.addEventListener('load',()=>window.KinballWebPush?.reconcile(session.user.id,db),{once:true});
     await Promise.all([loadWorkspace(),loadGroups(),loadExercises()]);
     if(!state.groups.length){setStatus($('#setupStatus'),'Aucun groupe entraîneur n’est associé à ce compte.',true);setCloud('Connecté',true);return}
     if(!state.selectedGroupId){$('#groupSelect').value=state.groups[0].id;state.selectedGroupId=state.groups[0].id}

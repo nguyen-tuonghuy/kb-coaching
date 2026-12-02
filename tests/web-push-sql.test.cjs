@@ -57,14 +57,17 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   await db.exec(migration('20261125131535_web_push.sql'));
   await db.exec(migration('20261125153000_web_push_video_coaches.sql'));
   const key = 'B' + 'a'.repeat(86), auth = 'a'.repeat(22);
+  const endpoint = n => 'https://fcm.googleapis.com/fcm/send/demo-' + n;
   await db.query('insert into private.web_push_configuration(vapid_public_key) values ($1)', [key]);
+  await db.query(`insert into private.web_push_devices(id,user_id,proof,endpoint,p256dh,auth_key,disabled_at)
+    values ($1,$2,$3,$4,$5,$6,now())`,[uuid(76),player,uuid(36),endpoint(6),key,auth]);
+  await db.exec(migration('20261202112204_web_push_device_lifecycle.sql'));
 
   async function as(user, role = 'authenticated') {
     await db.exec('reset role');
     await db.query("select set_config('request.jwt.claim.sub',$1,false)", [user || '']);
     await db.exec('set role ' + role);
   }
-  const endpoint = n => 'https://fcm.googleapis.com/fcm/send/demo-' + n;
   const register = (user, n, address = endpoint(n)) => db.query(
     'select public.register_web_push($1,$2,$3,$4,$5) as id', [user, uuid(30 + n), address, key, auth]);
   const prepare = async jobs =>
@@ -74,8 +77,8 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
     return (await db.query('select public.claim_web_push() as jobs')).rows[0].jobs;
   };
   const claim = async () => prepare(await claimLeases());
-  const finish = async (jobs, outcome) =>
-    db.query('select public.finish_web_push($1)', [JSON.stringify(jobs.map(job => ({ ...job, outcome })))]);
+  const finish = async (jobs, outcome, status=null) =>
+    db.query('select public.finish_web_push($1)', [JSON.stringify(jobs.map(job => ({ ...job, outcome, provider_status:status })))]);
   const capture = async (uid, sql) => { await as(uid, 'postgres'); await db.exec(sql); };
 
   await as(player);
@@ -98,7 +101,7 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   await as(outsider);
   await register(outsider, 3);
   await assert.rejects(register(player, 1), /Connexion requise/);
-  await assert.rejects(register(outsider, 1), /duplicate key/);
+  await assert.rejects(register(outsider, 1), /déjà enregistré/);
   await assert.rejects(db.query('select public.test_web_push($1)', [uuid(31)]), /inactif/);
   await as(absent);
   await register(absent, 4);
@@ -164,24 +167,89 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   jobs = await claim();
   assert.equal(jobs.length, 1);
   assert.equal(jobs[0].device, first);
-  await finish(jobs, 'retry');
+  await finish(jobs, 'retry',429);
   assert.deepEqual(await claim(), []);
   await as(null, 'postgres');
   await db.exec('update private.web_push_deliveries set next_at=now() where not done');
   const retried = await claim();
   assert.equal(retried.length, 1);
   assert.notEqual(retried[0].lease, jobs[0].lease);
-  await finish(jobs, 'expired');
+  await finish(jobs, 'expired',410);
   await as(player);
   assert.equal((await db.query('select public.web_push_device_active($1) as active', [uuid(31)])).rows[0].active, true);
   await as(null, 'service_role');
-  await finish(retried, 'expired');
+  await finish(retried, 'expired',410);
   await as(player);
   assert.equal((await db.query('select public.web_push_device_active($1) as active', [uuid(31)])).rows[0].active, false);
-  await db.query('select public.disable_web_push($1)', [uuid(32)]);
-  assert.equal((await db.query('select public.web_push_device_active($1) as active', [uuid(32)])).rows[0].active, false);
+  const status=async(proof=subProof)=> (await db.query('select public.web_push_device_state($1,$2) as result',[proof,endpoint(1)])).rows[0].result;
+  const subProof=uuid(31);
+  assert.equal((await status()).state,'expired');
+  await assert.rejects(register(player,1),/désactivé/);
+  // The seven-day cleanup preserves the reason and the endpoint match, not its keys.
+  await as(null,'postgres');
+  await db.query("update private.web_push_devices set disabled_at=now()-interval '8 days' where id=$1",[first]);
+  await db.exec("delete from private.web_push_devices where disabled_at<now()-interval '7 days'");
+  await as(player);
+  assert.equal((await status()).state,'expired');
+  assert.equal((await status()).matches,true);
+  await assert.rejects(register(player,1),/désactivé/);
+  assert.notEqual((await register(player,1,endpoint(22))).rows[0].id,first);
+  await as(null,'postgres');
+  assert.ok((await db.query("select kind from private.web_push_lifecycle where kind in ('provider_expired','provider_http')")).rows.length>=2);
+  await as(player);
+  await assert.rejects(db.query('select * from private.web_push_lifecycle'),/permission denied/);
+  await db.query('select public.disable_web_push($1)', [subProof]);
+  assert.equal((await status()).state,'revoked');
+  await assert.rejects(register(player,1,endpoint(13)),/désactivé/);
+
+  await db.query('select public.disable_web_push($1)',[uuid(32)]);
+  assert.equal((await db.query('select public.web_push_device_active($1) as active',[uuid(32)])).rows[0].active,false);
+  assert.equal((await status(uuid(36))).state,'unknown_disabled');
+  await assert.rejects(register(player,6,endpoint(29)),/désactivé/);
+  await as(null,'postgres');
+  await db.query('delete from private.web_push_devices where id=$1',[uuid(76)]);
+  await as(player);
+  assert.equal((await status(uuid(36))).state,'unknown_disabled');
+  await assert.rejects(register(player,6),/désactivé/);
+  await db.query('select public.disable_web_push($1)',[uuid(36)]);
+  assert.equal((await status(uuid(36))).state,'revoked');
+  await assert.rejects(db.query('select * from private.web_push_retired_subscriptions'),/permission denied/);
+
+
+  await db.query('select public.disable_web_push($1)',[uuid(38)]);
+  assert.equal((await status(uuid(38))).state,'revoked');
+  await assert.rejects(register(player,8),/désactivé/);
+
+  const removedActive=(await register(player,7)).rows[0].id;
+  await as(null,'postgres');
+  await db.query('delete from private.web_push_devices where id=$1',[removedActive]);
+  await as(player);
+  assert.equal((await status(uuid(37))).state,'missing');
+  assert.notEqual((await register(player,7)).rows[0].id,removedActive);
+  await db.query('select public.disable_web_push($1)',[uuid(37)]);
+
+  // Lease an old subscription, then replace it before the provider's 410 arrives.
+  await as(coach);
+  await db.query('select public.test_web_push($1)',[uuid(35)]);
+  const oldSubscription = await claim();
+  assert.equal(oldSubscription[0].device,coachDevice);
+  await as(coach);
+  assert.equal((await register(coach,5,endpoint(15))).rows[0].id,coachDevice);
+  await as(null,'service_role');
+  await finish(oldSubscription,'expired',410);
+  await as(coach);
+  assert.equal((await status(uuid(35))).state,'active');
+  await as(null,'postgres');
+  await db.query('update private.web_push_devices set tested_at=null where id=$1',[coachDevice]);
+  await as(coach);
+  await db.query('select public.test_web_push($1)',[uuid(35)]);
+  const temporary = await claim();
+  await finish(temporary,'retry',403);
+  await as(coach);
+  assert.equal((await status(uuid(35))).state,'active');
 
   await capture(coach, `
+    update private.web_push_deliveries set done=true where not done;
     update private.web_push_configuration set pilot_only=true;
     insert into private.web_push_pilots(user_id) values ('${player}');
   `);

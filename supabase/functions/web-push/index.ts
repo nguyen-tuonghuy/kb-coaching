@@ -11,6 +11,7 @@ type Delivery = Lease & {
   player: string | null;
   staff: boolean | null;
   send: boolean;
+  subscription_version?: string;
 };
 
 const env = (name: string) => Deno.env.get(name) ?? '';
@@ -36,11 +37,11 @@ function validEndpoint(endpoint: string) {
 }
 
 async function send(job: Delivery) {
-  const result = { event: job.event, device: job.device, lease: job.lease, outcome: 'skip', retry_after: 0 };
+  const result = { event: job.event, device: job.device, lease: job.lease, outcome: 'skip', retry_after: 0, subscription_version: job.subscription_version };
   if (!job.send) return result;
   if (!validEndpoint(job.endpoint)) {
     console.warn('[web-push] invalid provider', job.event);
-    return { ...result, outcome: 'expired' };
+    return { ...result, detail: 'invalid_endpoint' };
   }
   let request;
   try {
@@ -61,7 +62,7 @@ async function send(job: Delivery) {
     });
   } catch {
     console.error('[web-push] cannot prepare delivery', job.event);
-    return { ...result, outcome: 'retry' };
+    return { ...result, outcome: 'retry', detail: 'provider_configuration' };
   }
   try {
     const response = await fetch(job.endpoint, {
@@ -71,21 +72,22 @@ async function send(job: Delivery) {
       redirect: 'error',
       signal: AbortSignal.timeout(8000),
     });
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     if (response.ok) return { ...result, outcome: 'sent' };
-    if (response.status === 404 || response.status === 410) return { ...result, outcome: 'expired' };
+    if (response.status === 404 || response.status === 410) return { ...result, outcome: 'expired', provider_status: response.status };
     console.warn('[web-push] provider HTTP', response.status, job.event);
     const header = response.headers.get('retry-after');
     const seconds = header && /^\d+$/.test(header) ? Number(header) :
       header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : 0;
     return {
       ...result,
+      provider_status: response.status,
       outcome: [401, 403, 408, 429].includes(response.status) || response.status >= 500 ? 'retry' : 'skip',
       retry_after: Number.isFinite(seconds) ? Math.max(0, Math.min(1800, seconds)) : 0,
     };
   } catch {
     console.warn('[web-push] provider unavailable', job.event);
-    return { ...result, outcome: 'retry' };
+    return { ...result, outcome: 'retry', detail: 'provider_network' };
   }
 }
 

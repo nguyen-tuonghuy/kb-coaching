@@ -197,7 +197,10 @@ $$('.shortcutBtn').forEach(b=>b.onclick=()=>selectContext(b.dataset.context)); $
 $('#back5').onclick=()=>seek(-5);$('#forward5').onclick=()=>seek(5);$('#togglePlay').onclick=togglePlay;$('#undoLast').onclick=undoLast;
 window.addEventListener('keydown',e=>{if(isTyping())return; const k=e.key.toLowerCase(); if(['1','2','3','4','s','d','f',' ','arrowleft','arrowright','backspace'].includes(k))e.preventDefault(); if(k==='1')selectContext('game_center');else if(k==='2')selectContext('restart_center');else if(k==='3')selectContext('restart_line');else if(k==='4')selectContext('restart_corner');else if(k==='s')saveOutcome('point');else if(k==='d')saveOutcome('defended');else if(k==='f')saveOutcome('attack_fault');else if(k===' ')togglePlay();else if(k==='arrowleft')seek(-5);else if(k==='arrowright')seek(5);else if(k==='backspace')undoLast()});
 syncMobileUi();
-(async()=>{try{const {data:{session}}=await db.auth.getSession();if(!session?.user){location.href='./';return}currentUser=session.user;await loadWorkspace();await loadSessions();setStatus($('#sessionStatus'),'Prêt · collecte rapide mutualisée H / F.')}catch(e){setStatus($('#sessionStatus'),e.message||String(e),true)}})();
+(async()=>{try{const {data:{session}}=await db.auth.getSession();if(!session?.user){location.href='./';return}currentUser=session.user;
+  if(window.KinballWebPush)void window.KinballWebPush.reconcile(session.user.id,db);
+  else window.addEventListener('load',()=>window.KinballWebPush?.reconcile(session.user.id,db),{once:true});
+  await loadWorkspace();await loadSessions();setStatus($('#sessionStatus'),'Prêt · collecte rapide mutualisée H / F.')}catch(e){setStatus($('#sessionStatus'),e.message||String(e),true)}})();
 </script>
 <script src="js/pwa.js"></script>
 </body>

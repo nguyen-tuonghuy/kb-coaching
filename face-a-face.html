@@ -229,6 +229,8 @@ function renderCountry(country){
 }
 async function init(){
   const {data:{user},error}=await db.auth.getUser();if(error)throw error;if(!user){$('#status').textContent='Tu dois être connecté à Kinball Coach pour accéder à cette page.';return}
+  if(window.KinballWebPush)void window.KinballWebPush.reconcile(user.id,db);
+  else window.addEventListener('load',()=>window.KinballWebPush?.reconcile(user.id,db),{once:true});
   currentUser=user;await fetchGroups();
   const requested=params.get('group');
   const initial=(requested&&groups.some(g=>g.id===requested))?requested:(groups[0]?.id||'');

@@ -1,7 +1,8 @@
 const CATEGORIES = ['videos', 'messages', 'training'];
 
 async function rpc(db, name, args) {
-  const { data, error } = await db.rpc(name, args);
+  const query = db.rpc(name, args);
+  const { data, error } = await (query.abortSignal ? query.abortSignal(AbortSignal.timeout(5000)) : query);
   if (error) throw error;
   return data;
 }
@@ -26,54 +27,168 @@ function decodeKey(key) {
   return Uint8Array.from(atob(key.replace(/-/g, '+').replace(/_/g, '/') + '='), char => char.charCodeAt(0));
 }
 
-async function enable(db, owner, registration, key, lifecycle) {
-  const { storedDevice, rememberDevice, binding, removeDevice } = lifecycle;
-  const { data, error } = await db.auth.getSession();
-  if (error || data?.session?.user?.id !== owner) throw new Error('Account changed');
-  const old = storedDevice();
-  if (old && old.owner !== owner) await removeDevice(null, old.owner);
-  let subscription = await registration.pushManager.getSubscription();
-  let device = storedDevice();
-  if (!device || !subscription || device.endpoint !== subscription.endpoint ||
-      !await rpc(db, 'web_push_device_active', { p_proof: device.proof })) {
-    if (device) await removeDevice(db, device.owner);
-    else if (subscription) await subscription.unsubscribe();
-    subscription = await registration.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: decodeKey(key),
-    });
-    device = { owner, proof: crypto.randomUUID(), endpoint: subscription.endpoint };
-  }
-  let registered = false;
+const labels = {
+  disabled: 'Notifications désactivées sur cet appareil.',
+  active: 'Abonnement enregistré. Lance un test pour vérifier la réception.',
+  cleanup: 'Désactivation incomplète. Utilise « Désactiver » pour reprendre le nettoyage.',
+  confirmation: 'Ancien abonnement désactivé pour un motif inconnu. Confirme son remplacement avec « Activer ».',
+  noLock: 'Ce navigateur ne permet pas de sécuriser la liaison entre onglets. Utilise un navigateur compatible.',
+  conflict: 'Cet abonnement est déjà enregistré. Réessaie d’activer les notifications pour le remplacer.',
+  repair: 'L’abonnement doit être réparé. Utilise « Activer sur cet appareil » pour le rétablir.',
+  blocked: 'Les notifications sont bloquées par le navigateur. Vérifie les réglages de cet appareil.',
+  unknown: 'État temporairement indéterminé. Réessaie lorsque la connexion sera disponible.',
+  preparing: 'L’application se prépare. Ferme ces réglages et réessaie.',
+  unavailable: 'Les notifications push ne sont pas encore disponibles pour ce compte.',
+};
+
+export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
+  const { storedDevice, rememberDevice, intent, rememberIntent, sessionFor, marker,
+    getBinding, binding, retireDisplay, removeDevice, pendingCleanup, flushRevocation, generation } = lifecycle;
+  const epoch = generation();
+  let attempted = false;
+  const reportRepair = succeeded => {
+    void sessionFor(db,owner).then(() => {
+      if (generation() === epoch) return rpc(db,'report_web_push_repair',{p_succeeded:succeeded});
+    }).catch(() => {});
+  };
   try {
-    const { keys } = subscription.toJSON();
-    const id = await rpc(db, 'register_web_push', {
-      p_owner: owner, p_proof: device.proof, p_endpoint: subscription.endpoint, p_p256dh: keys.p256dh, p_auth: keys.auth,
+    const session = await sessionFor(db, owner);
+    if (pendingCleanup(owner) || (!intent(owner).enabled && storedDevice()?.owner === owner)) {
+      const current = storedDevice();
+      const done = current?.owner === owner ? (await removeDevice(db,owner)).done : await flushRevocation(db,owner);
+      if (!done) return 'cleanup';
+    }
+    const paused = intent(owner).paused;
+    if (paused && (paused === marker(session) || paused === "unknown")) return 'disabled';
+    if (!navigator.locks) return 'noLock';
+    if (!explicit && !intent(owner).enabled) return 'disabled';
+    if (Notification.permission === 'denied') return 'blocked';
+    if (Notification.permission !== 'granted') return 'repair';
+    const registration = await navigator.serviceWorker.getRegistration();
+    if (!registration?.active) return 'preparing';
+
+    let device = storedDevice();
+    if (device && device.owner !== owner) {
+      rememberIntent(device.owner, intent(device.owner));
+      const removed = await removeDevice(null,device.owner);
+      if (!removed.safe || storedDevice()) return 'cleanup';
+      device = null;
+    }
+    if (device?.conflict && !explicit) return 'conflict';
+    let subscription = await registration.pushManager.getSubscription();
+    const bound = await getBinding();
+    const freshCheck = device?.checkedAt > Date.now() - 45000;
+    if (!explicit && freshCheck && device.sessionMarker === marker(session) && device.id && bound === device.id && subscription?.endpoint === device.endpoint &&
+        (!subscription.expirationTime || subscription.expirationTime > Date.now())) return 'active';
+
+    const server = await rpc(db, 'web_push_device_state', {
+      p_proof: device?.proof ?? null, p_endpoint: subscription?.endpoint ?? null,
     });
-    registered = true;
-    rememberDevice(device);
-    await binding(registration, id);
+    if (!server?.key) return 'unavailable';
+    if (server.state === 'revoked' && !explicit) {
+      await sessionFor(db,owner);
+      if (generation() !== epoch || !intent(owner).enabled) return 'disabled';
+      rememberIntent(owner, {enabled:false});
+      return (await removeDevice(db,owner)).done ? 'disabled' : 'cleanup';
+    }
+    const legacy = server.state === 'unknown_disabled';
+    if (legacy && !explicit) {
+      // Preserve consent and proof while requiring confirmation. Retire the display binding.
+      await sessionFor(db,owner);
+      await retireDisplay(registration);
+      return 'confirmation';
+    }
+    const guard = async () => {
+      const current = await sessionFor(db, owner);
+      if (generation() !== epoch || !intent(owner).enabled || intent(owner).paused || pendingCleanup(owner) ||
+          marker(current) !== marker(session)) throw new Error('Push account changed');
+    };
+    if (generation() !== epoch) return 'disabled';
+    if (explicit || paused) rememberIntent(owner, {enabled:true,optOut:intent(owner).optOut});
+    const key = decodeKey(server.key);
+    const oldKey = subscription?.options?.applicationServerKey;
+    const differentKey = oldKey && (
+      oldKey.byteLength !== key.length || new Uint8Array(oldKey).some((byte,index) => byte !== key[index])
+    );
+    const replace = subscription && (!device || legacy || device.conflict || server.state === 'revoked' ||
+      (server.state === 'expired' && server.matches) || differentKey ||
+      (subscription.expirationTime && subscription.expirationTime <= Date.now()));
+    if (server.state === 'active' && server.matches && !replace && bound === server.id) {
+      await guard();
+      rememberDevice({...device,id:server.id,endpoint:subscription.endpoint,checkedAt:Date.now(),sessionMarker:marker(session)});
+      return 'active';
+    }
+    attempted = !explicit;
+    await guard();
+    if (server.state === 'active' && server.matches && !replace) {
+      await binding(server.id);
+      try { await guard(); }
+      catch (error) { await retireDisplay(registration); throw error; }
+      rememberDevice({...device,id:server.id,endpoint:subscription.endpoint,checkedAt:Date.now(),sessionMarker:marker(session)});
+      if (attempted) reportRepair(true);
+      attempted = false;
+      return 'active';
+    }
+    if (replace || !subscription) await retireDisplay(registration);
+    if (replace) {
+      if (await subscription.unsubscribe() !== true) return 'repair';
+      subscription = null;
+    }
+    if (server.state === 'revoked' || legacy) device = null;
+    if (!device) {
+      device = {owner,proof:crypto.randomUUID()};
+      rememberDevice(device);
+    }
+    if (!subscription) {
+      try {
+        subscription = await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+      } catch (error) {
+        if (error?.name === 'NotAllowedError' || error?.name === 'InvalidStateError') return 'repair';
+        throw error;
+      }
+    }
+    await guard();
+    // Persist the proof and endpoint before writing. A lost HTTP response can then be replayed.
+    rememberDevice({...device,endpoint:subscription.endpoint,checkedAt:0});
+    const {keys} = subscription.toJSON();
+    const id = await rpc(db, 'register_web_push', {
+      p_owner:owner,p_proof:device.proof,p_endpoint:subscription.endpoint,p_p256dh:keys.p256dh,p_auth:keys.auth,
+    });
+    await guard();
+    await binding(id);
+    try { await guard(); }
+    catch (error) { await retireDisplay(registration); throw error; }
+    rememberDevice({...device,conflict:false,id,endpoint:subscription.endpoint,checkedAt:Date.now(),sessionMarker:marker(session)});
+    if (attempted) reportRepair(true);
+    attempted = false;
+    return 'active';
   } catch (error) {
-    await binding(registration, null).catch(() => {});
-    if (registered) await rpc(db, 'disable_web_push', { p_proof: device.proof }).catch(() => {});
-    await subscription.unsubscribe().catch(() => {});
-    rememberDevice(null);
-    throw error;
+    if (error?.code === '23505' && generation() === epoch) {
+      const device = storedDevice();
+      if (device?.owner === owner && intent(owner).enabled && !pendingCleanup(owner)) {
+        rememberDevice({...device,conflict:true,checkedAt:0});
+      }
+      return 'conflict';
+    }
+    // Network/storage failures leave consent and the known subscription available for a later retry.
+    return 'unknown';
+  } finally {
+    if (attempted && generation() === epoch) reportRepair(false);
   }
 }
 
 export function openSettings(db, owner, lifecycle) {
-  const { storedDevice, deviceLock, removeDevice, reconcile } = lifecycle;
+  const { storedDevice, deviceLock, removeDevice, intent, rememberIntent, sessionFor, pendingCleanup } = lifecycle;
   const dialog = document.querySelector('#webPushDialog');
   if (!owner || !dialog || dialog.open) return;
   const status = dialog.querySelector('[role=status]');
   const buttons = Object.fromEntries(['enable', 'disable', 'test', 'save'].map(action =>
     [action, dialog.querySelector(`[data-push-action="${action}"]`)]));
   const fields = Object.fromEntries(CATEGORIES.map(category => [category, dialog.querySelector(`[name="${category}"]`)]));
-  let pending = false, active = false, key = '', registration, applicable = false, preferencesLoaded = false;
+  let pending = false, active = false, available = true, applicable = false, preferencesLoaded = false;
   const sync = () => {
-    buttons.enable.disabled = pending || active || !key || !applicable;
-    buttons.disable.disabled = pending || storedDevice()?.owner !== owner;
+    buttons.enable.disabled = pending || active || !available || !applicable || !navigator.locks || pendingCleanup(owner);
+    buttons.disable.disabled = pending || (!intent(owner).enabled && !pendingCleanup(owner));
     buttons.test.disabled = pending || !active || !applicable;
     buttons.save.disabled = pending || !preferencesLoaded;
     Object.values(fields).forEach(field => { field.disabled = buttons.save.disabled; });
@@ -87,22 +202,40 @@ export function openSettings(db, owner, lifecycle) {
     finally { pending = false; sync(); }
   };
   buttons.enable.onclick = () => report(async () => {
+    if (!navigator.locks || pendingCleanup(owner)) return;
+    const optOut = intent(owner).optOut;
     if (Notification.permission !== 'granted' && await Notification.requestPermission() !== 'granted') {
       status.textContent = platformIssue() || 'Autorisation non accordée.';
       applicable = !platformIssue();
       return;
     }
-    await deviceLock(() => enable(db, owner, registration, key, lifecycle));
-    active = true;
-    status.textContent = 'Notifications actives sur cet appareil.';
+    const state = await deviceLock(async () => {
+      await sessionFor(db, owner);
+      if (intent(owner).optOut !== optOut || pendingCleanup(owner)) return 'disabled';
+      rememberIntent(owner,{...intent(owner),enabled:true});
+      return reconcileDevice(db, owner, lifecycle, true);
+    });
+    active = state === 'active';
+    status.textContent = labels[state];
   }, 'Impossible d’activer les notifications sur cet appareil.');
   buttons.disable.onclick = () => report(async () => {
-    try { await deviceLock(() => removeDevice(db, owner)); }
-    finally { active = false; }
-    status.textContent = 'Notifications désactivées sur cet appareil.';
+    try {
+      const done = await deviceLock(async () => {
+        await sessionFor(db,owner);
+        rememberIntent(owner,{enabled:false,optOut:crypto.randomUUID()});
+        if (storedDevice()?.owner === owner) return (await removeDevice(db,owner)).done;
+        return lifecycle.flushRevocation(db,owner);
+      });
+      status.textContent = labels[done ? 'disabled' : 'cleanup'];
+    } finally { active = false; }
   }, 'Désactivation incomplète. Réessaie depuis cet appareil.');
   buttons.test.onclick = () => report(async () => {
-    await rpc(db, 'test_web_push', { p_proof: storedDevice()?.proof });
+    await deviceLock(async () => {
+      await sessionFor(db,owner);
+      const device = storedDevice();
+      if (device?.owner !== owner || pendingCleanup(owner)) throw new Error('Push device unavailable');
+      await rpc(db,'test_web_push',{p_proof:device.proof});
+    });
     status.textContent = 'Test mis en file d’attente. Il devrait arriver dans les prochaines minutes.';
   }, 'Test indisponible. Attends deux minutes avant de réessayer.');
   buttons.save.onclick = () => report(async () => {
@@ -122,24 +255,11 @@ export function openSettings(db, owner, lifecycle) {
       for (const category of CATEGORIES) fields[category].checked = preferences.data?.[category] ?? true;
       preferencesLoaded = true;
     }
-    if (issue) { status.textContent = issue; return; }
-    await reconcile(owner);
-    registration = await navigator.serviceWorker.getRegistration();
-    if (!registration?.active) {
-      registration = null;
-      status.textContent = 'L’application se prépare. Ferme ces réglages et réessaie.';
-      return;
-    }
-    const device = storedDevice();
-    const [publicKey, subscription, registered] = await Promise.all([
-      rpc(db, 'web_push_public_key'),
-      registration.pushManager.getSubscription(),
-      device ? rpc(db, 'web_push_device_active', { p_proof: device.proof }) : false,
-    ]);
-    key = publicKey || '';
-    active = Boolean(key && registered && subscription?.endpoint === device?.endpoint &&
-      Notification.permission === 'granted');
-    status.textContent = !key ? 'Les notifications push ne sont pas encore disponibles.' : active ?
-      'Notifications actives sur cet appareil.' : 'Notifications désactivées sur cet appareil.';
+    if (issue && !pendingCleanup(owner)) { status.textContent = issue; return; }
+    const state = await deviceLock(() => reconcileDevice(db, owner, lifecycle));
+    if (state === 'disabled') available = Boolean(await rpc(db, 'web_push_public_key'));
+    active = state === 'active';
+    if (state !== 'disabled') available = state !== 'unavailable';
+    status.textContent = labels[!available ? 'unavailable' : state];
   }, 'Impossible de lire l’état des notifications.');
 }

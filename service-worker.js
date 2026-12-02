@@ -36,6 +36,12 @@ async function pushBinding() {
   return response ? response.text() : '';
 }
 
+// Keep notification display and click routing ordered with explicit sign-out in other tabs.
+function pushDeviceLock(action) {
+  const name = 'kc-web-push-device:' + new URL(self.registration.scope).pathname;
+  return self.navigator?.locks ? self.navigator.locks.request(name, action) : Promise.resolve();
+}
+
 function pushDestination(data) {
   const group = WEB_PUSH_UUID.test(data.group) ? data.group : null;
   const player = WEB_PUSH_UUID.test(data.player) ? data.player : null;
@@ -59,7 +65,7 @@ function pushDestination(data) {
 }
 
 self.addEventListener('push', event => {
-  event.waitUntil((async () => {
+  event.waitUntil(pushDeviceLock(async () => {
     let payload;
     try { payload = event.data?.json(); } catch { return; }
     if (!payload || !Object.hasOwn(PUSH_COPY, payload.kind) || !WEB_PUSH_UUID.test(payload.id)
@@ -74,12 +80,12 @@ self.addEventListener('push', event => {
       tag: payload.id,
       data: { device: payload.device, kind: payload.kind, group: payload.group, player: payload.player, staff: payload.staff === true },
     });
-  })());
+  }));
 });
 
 self.addEventListener('notificationclick', event => {
   event.notification.close();
-  event.waitUntil((async () => {
+  event.waitUntil(pushDeviceLock(async () => {
     const data = event.notification.data;
     if (!data || data.device !== await pushBinding() || !Object.hasOwn(PUSH_COPY, data.kind)) return;
     const scope = new URL(self.registration.scope);
@@ -93,5 +99,5 @@ self.addEventListener('notificationclick', event => {
       if (navigated) return navigated.focus();
     }
     return clients.openWindow(target.href);
-  })());
+  }));
 });
