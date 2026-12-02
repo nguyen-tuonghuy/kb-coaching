@@ -6,6 +6,8 @@ const {PGlite}=require('@electric-sql/pglite');
 
 const root=path.resolve(__dirname,'..');
 const migration=fs.readFileSync(path.join(root,'supabase/migrations/20261015120000_allow_video_review_without_global_comment.sql'),'utf8');
+const driveMigration=fs.readFileSync(path.join(root,'supabase/migrations/20261202061622_player_video_drive_setup.sql'),'utf8');
+const deployedRpcs=fs.readFileSync(path.join(__dirname,'fixtures/player-video-rpcs.sql'),'utf8');
 const db=new PGlite();
 const ids={
   group:'10000000-0000-4000-8000-000000000001',
@@ -30,6 +32,15 @@ before(async()=>{
     create schema private;
     create role authenticated;
     create role anonymous_probe;
+    create role anon;
+    create role service_role;
+    create table public.coaching_groups(id uuid primary key);
+    create table public.players(id uuid primary key,display_name text not null);
+    create table public.coaching_group_players(group_id uuid,player_id uuid,active boolean,primary key(group_id,player_id));
+    create table public.coaching_group_coaches(group_id uuid,user_id uuid,role text);
+    create table public.coaching_player_accounts(group_id uuid,player_id uuid,user_id uuid);
+    create table public.coaching_player_drive_links(group_id uuid,player_id uuid,drive_folder_id text,feedback_doc_id text,primary key(group_id,player_id));
+    create function public.register_my_player_video(uuid,text,text,text,bigint,text,text) returns uuid language sql as $$ select null::uuid $$;
     create function auth.uid() returns uuid language sql stable as $$
       select nullif(current_setting('request.jwt.claim.sub',true),'')::uuid
     $$;
@@ -41,6 +52,7 @@ before(async()=>{
       id uuid primary key,
       group_id uuid not null,
       status text not null default 'new',
+      player_id uuid,
       reviewed_by uuid,
       reviewed_at timestamptz,
       review_text text not null default '',
@@ -48,9 +60,11 @@ before(async()=>{
       feedback_sync_error text
     );
     create table public.coaching_player_video_notes(
-      id uuid primary key,
+      id uuid primary key default gen_random_uuid(),
       video_id uuid not null references public.coaching_player_videos(id) on delete cascade,
-      group_id uuid not null
+      group_id uuid not null,
+      player_id uuid, author_user_id uuid, note_time_ms integer, note_text text,
+      snapshot_data_url text, drawing_data jsonb, updated_at timestamptz
     );
     create table public.coaching_player_video_reads(
       video_id uuid not null references public.coaching_player_videos(id) on delete cascade,
@@ -69,11 +83,14 @@ before(async()=>{
       ('${ids.videoWithComment}','${ids.group}','new',''),
       ('${ids.emptyVideo}','${ids.group}','new',''),
       ('${ids.legacyVideo}','${ids.group}','reviewed','Ancien retour');
-    insert into public.coaching_player_video_notes values
+    grant select,insert,update,delete on public.coaching_player_videos to authenticated;
+    insert into public.coaching_player_video_notes(id,video_id,group_id) values
       ('${ids.note}','${ids.videoWithNote}','${ids.group}'),
       ('${ids.legacyNote}','${ids.legacyVideo}','${ids.group}');
   `);
+  await db.exec(deployedRpcs);
   await db.exec(migration);
+  await db.exec(driveMigration);
 });
 
 after(async()=>db.close());
@@ -125,4 +142,27 @@ test('un partage repères seuls obsolète n efface pas un commentaire déjà pub
   await db.query(`select public.review_player_video($1,$2,null)`,[ids.group,ids.legacyVideo]);
   const video=await db.query(`select status,review_text from public.coaching_player_videos where id=$1`,[ids.legacyVideo]);
   assert.deepEqual(video.rows[0],{status:'reviewed',review_text:'Retour actualisé'});
+});
+
+
+test('les RPC de validation, de retour et de repères restent utilisables après révocation des écritures directes',async()=>{
+  await setUser(ids.coach);
+  await db.exec('set role authenticated');
+  try {
+    await assert.rejects(db.query('update public.coaching_player_videos set status=$1',['seen']),{code:'42501'});
+    await db.query('select public.mark_player_video_seen($1,$2)',[ids.group,ids.emptyVideo]);
+    const seen=await db.query('select status from public.coaching_player_videos where id=$1',[ids.emptyVideo]);
+    assert.equal(seen.rows[0].status,'seen');
+    const created=await db.query('select public.add_player_video_note($1,$2,$3,$4) as id',[ids.group,ids.emptyVideo,100,'Repère']);
+    const note=created.rows[0].id;
+    await db.query('select public.update_player_video_note($1,$2,$3,$4)',[ids.group,note,250,'Repère modifié']);
+    await db.query('select public.review_player_video($1,$2,$3)',[ids.group,ids.emptyVideo,'Retour du staff']);
+    const video=await db.query('select status,review_text from public.coaching_player_videos where id=$1',[ids.emptyVideo]);
+    assert.deepEqual(video.rows[0],{status:'reviewed',review_text:'Retour du staff'});
+    await db.query('select public.delete_player_video_note($1,$2)',[ids.group,note]);
+    await assert.rejects(db.query('select public.update_player_video_note($1,$2,$3,$4)',[ids.group,note,250,'Absent']),/Repère introuvable/);
+    await setUser(ids.player);
+    await assert.rejects(db.query('select public.mark_player_video_seen($1,$2)',[ids.group,ids.emptyVideo]),/Accès entraîneur refusé/);
+    await assert.rejects(db.query('select public.add_player_video_note($1,$2,$3,$4)',[ids.group,ids.emptyVideo,50,'Interdit']),/Accès entraîneur refusé/);
+  } finally {await db.exec('reset role');}
 });

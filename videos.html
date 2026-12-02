@@ -52,13 +52,13 @@
     <div class="small" id="status"></div>
 
     <section class="upload" id="uploadCard">
-      <div><strong>Ajouter une vidéo</strong><div class="small" style="margin-top:3px">Le fichier est envoyé directement dans ton dossier Google Drive existant.</div></div>
+      <div><strong>Ajouter une vidéo</strong><div class="small" style="margin-top:3px">Le fichier est envoyé directement vers Google Drive.</div></div>
       <div class="grid2">
-        <div class="field"><label>Vidéo</label><input id="fileInput" type="file" accept="video/*"></div>
-        <div class="field"><label>Titre (facultatif)</label><input id="titleInput" maxlength="180" placeholder="Ex. Frappes ligne · entraînement"></div>
+        <div class="field"><label for="fileInput">Vidéo</label><input id="fileInput" type="file" accept="video/*"></div>
+        <div class="field"><label for="titleInput">Titre (facultatif)</label><input id="titleInput" maxlength="180" placeholder="Ex. Frappes ligne · entraînement"></div>
       </div>
-      <div class="field"><label>Message au staff (facultatif)</label><textarea id="commentInput" maxlength="1500" placeholder="Ce que tu veux faire regarder, sensation, question…"></textarea></div>
-      <div class="actions"><button class="primary" id="uploadBtn">Envoyer la vidéo</button><span class="small" id="uploadStatus"></span></div>
+      <div class="field"><label for="commentInput">Message au staff (facultatif)</label><textarea id="commentInput" maxlength="1500" placeholder="Ce que tu veux faire regarder, sensation, question…"></textarea></div>
+      <div class="actions"><button class="primary" id="uploadBtn">Envoyer la vidéo</button><span class="small" id="uploadStatus" role="status" aria-live="polite"></span></div>
       <div class="progress hidden" id="uploadProgress"><div></div></div>
     </section>
 
@@ -169,6 +169,7 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script defer src="js/video-drive.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
 const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
@@ -211,6 +212,15 @@ function returnFromVideoToDashboard(){
     return;
   }
   location.href='./';
+}
+
+const driveReady=new Promise(resolve=>document.addEventListener('DOMContentLoaded',
+  ()=>resolve(window.KinballVideoDrive),{once:true}));
+
+async function videoDrive(){
+  const drive=window.KinballVideoDrive||await driveReady;
+  if(!drive)throw new Error('Le module vidéo n’a pas pu être chargé. Actualise la page.');
+  return drive;
 }
 
 const state={
@@ -349,39 +359,11 @@ function renderVideos(){
 
 async function syncDrive(){
   setStatus('Synchronisation Drive…');
-  const {data,error}=await db.functions.invoke('player-drive',{body:{action:'sync',group_id:state.groupId,player_id:state.isCoach?state.playerId:null}});
-  if(error)throw error;if(data?.error)throw new Error(data.error);
+  const drive=await videoDrive();
+  const data=await drive.invoke(db,{action:'sync',group_id:state.groupId,player_id:state.isCoach?state.playerId:null},
+    'Impossible de synchroniser les vidéos Drive.');
   setStatus(`${Number(data?.count||0)} vidéo(s) trouvée(s) dans Drive.`,'ok');
   await loadVideos();
-}
-
-async function uploadVideo(){
-  const file=$('#fileInput').files?.[0],status=$('#uploadStatus'),button=$('#uploadBtn');
-  if(!file){status.textContent='Choisis une vidéo.';return}
-  if(!String(file.type||'').startsWith('video/')){status.textContent='Le fichier sélectionné n’est pas une vidéo.';return}
-  button.disabled=true;status.textContent='Préparation de l’envoi…';
-  try{
-    const title=$('#titleInput').value.trim(),comment=$('#commentInput').value.trim();
-    const {data:init,error:initError}=await db.functions.invoke('player-drive',{body:{action:'init_upload',group_id:state.groupId,file_name:file.name,mime_type:file.type||'application/octet-stream',size_bytes:file.size}});
-    if(initError)throw initError;if(init?.error)throw new Error(init.error);
-
-    const progress=$('#uploadProgress'),bar=progress.querySelector('div');progress.classList.remove('hidden');
-    await new Promise((resolve,reject)=>{
-      const xhr=new XMLHttpRequest();xhr.open('PUT',init.upload_url,true);xhr.setRequestHeader('Content-Type',file.type||'application/octet-stream');
-      xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';status.textContent=`Envoi ${p} %`}};
-      xhr.onerror=()=>resolve();
-      xhr.onload=()=>{if((xhr.status>=200&&xhr.status<300)||xhr.status===0)resolve();else reject(new Error(`Google Drive a refusé l’envoi (${xhr.status}).`))};
-      xhr.send(file);
-    });
-
-    status.textContent='Vérification dans Google Drive…';
-    const {data:finalize,error:finalizeError}=await db.functions.invoke('player-drive',{body:{action:'finalize_upload',group_id:state.groupId,file_name:file.name,mime_type:file.type||'application/octet-stream',size_bytes:file.size,title:title||null,comment:comment||null}});
-    if(finalizeError)throw finalizeError;if(finalize?.error)throw new Error(finalize.error);
-
-    $('#fileInput').value='';$('#titleInput').value='';$('#commentInput').value='';bar.style.width='100%';status.textContent='Vidéo envoyée au staff.';
-    await loadVideos();
-  }catch(e){status.textContent=errorText(e);console.error(e)}
-  finally{button.disabled=false}
 }
 
 async function markSeen(videoId){
@@ -528,13 +510,9 @@ async function getWorkerStreamUrl(videoId=state.currentVideoId){
   if(videoId===state.currentVideoId&&state.proxyStreamUrl)return state.proxyStreamUrl;
   if(!videoId)throw new Error('Vidéo non sélectionnée.');
 
-  const {data,error}=await db.functions.invoke('player-drive',{body:{
-    action:'get_stream_url',
-    group_id:state.groupId,
-    video_id:videoId
-  }});
-  if(error)throw error;
-  if(data?.error)throw new Error(data.error);
+  const drive=await videoDrive();
+  const data=await drive.invoke(db,{action:'get_stream_url',group_id:state.groupId,video_id:videoId},
+    'Impossible de préparer la lecture de cette vidéo.');
   if(!data?.stream_url)throw new Error('Lien vidéo sécurisé absent.');
 
   if(videoId===state.currentVideoId)state.proxyStreamUrl=data.stream_url;
@@ -827,7 +805,16 @@ $('#logout').onclick=()=>{
   if(confirm('Voulez-vous vraiment vous déconnecter ?'))signOut();
 };
 $('#syncBtn').onclick=()=>syncDrive().catch(e=>setStatus(errorText(e),'error'));
-$('#uploadBtn').onclick=uploadVideo;
+void videoDrive().then(drive=>{
+  drive.bindPlayerUpload({db,state,loadVideos,updateFolder:id=>{
+    state.config={...state.config,drive_folder_id:id};
+    $('#driveLink').href=`https://drive.google.com/drive/folders/${encodeURIComponent(id)}`;
+    $('#driveLink').classList.remove('hidden');
+  }});
+}).catch(error=>{
+  $('#uploadBtn').disabled=true;
+  $('#uploadStatus').textContent=errorText(error);
+});
 $('#closePlayer').onclick=()=>guardAnalysisExit(closeVideo);$('#prevFrame').onclick=()=>step(-1);$('#nextFrame').onclick=()=>step(1);$('#playPause').onclick=togglePlay;
 $$('[data-rate]').forEach(b=>b.onclick=()=>setRate(Number(b.dataset.rate)));
 $('#video').addEventListener('timeupdate',updateTime);$('#video').addEventListener('loadedmetadata',()=>{updateTime();syncCanvas()});$('#video').addEventListener('loadeddata',syncCanvas);$('#video').addEventListener('seeked',syncCanvas);$('#video').addEventListener('ratechange',updateRate);

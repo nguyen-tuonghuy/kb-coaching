@@ -62,6 +62,8 @@ async function loadVideoPage({client,url='https://local.test/videos.html?group=g
   const context=dom.getInternalVMContext();
   const source=[...w.document.querySelectorAll('script:not([src])')].map(script=>script.textContent).find(text=>text.includes("const SUPABASE_URL="));
   if(!source)throw new Error('Inline video application script not found');
+  const driveScript=path.join(root,'js/video-drive.js');
+  new vm.Script(fs.readFileSync(driveScript,'utf8'),{filename:driveScript}).runInContext(context);
   new vm.Script(source,{filename:path.join(root,'videos.html')}).runInContext(context);
   await settle();await settle();
   return {
