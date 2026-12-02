@@ -100,6 +100,8 @@ async function loadDashboard(){
 async function init(){
   const {data:{session}}=await db.auth.getSession();
   if(!session?.user){location.href='index.html';return}
+  if(window.KinballWebPush)void window.KinballWebPush.reconcile(session.user.id,db);
+  else window.addEventListener('load',()=>window.KinballWebPush?.reconcile(session.user.id,db),{once:true});
   setCloud('Synchronisé',true);
   const {data,error}=await db.from('coaching_groups').select('id,name').order('name');
   if(error)throw error;
@@ -113,7 +115,7 @@ async function init(){
   await loadDashboard();
 }
 $('#refreshBtn').onclick=()=>loadDashboard();
-$('#logout').onclick=async()=>{if(!confirm('Voulez-vous vraiment vous déconnecter ?'))return;await window.KinballWebPush?.disconnect(db);await db.auth.signOut();location.href='index.html'};
+$('#logout').onclick=async()=>{if(!confirm('Voulez-vous vraiment vous déconnecter ?'))return;if(await window.KinballWebPush?.disconnect(db)===false){alert('Impossible de sécuriser la déconnexion des notifications. Réessaie.');return;}await db.auth.signOut();location.href='index.html'};
 init().catch(e=>{setCloud('Erreur',false);setStatus(e.message||String(e),true)}).finally(()=>document.getElementById('startupScreen')?.remove());
 </script>
 <script src="js/pwa.js"></script>

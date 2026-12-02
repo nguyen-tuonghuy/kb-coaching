@@ -152,3 +152,37 @@ Les tests du service worker simulent les événements et la réutilisation des f
 ## Ajouter une catégorie
 
 Ajoute la préférence RLS et son contrôle de formulaire, puis rattache un type d’événement à une transition métier durable. Définis les destinataires, l’exclusion de l’auteur et la vérification d’accès dans `private.web_push_targets`. Ajoute une clé de déduplication stable, la copie générique et une destination interne prédéfinie dans le service worker. Étends les tests SQL et les tests de clic. Le répartiteur continue à traiter les mêmes contrats de file et de livraison.
+
+## Réconciliation des abonnements
+
+L’intention est conservée localement pour chaque compte et appareil. Un appareil déjà enregistré avec l’ancien frontend vaut consentement initial. Après perte de toutes les preuves locales, l’utilisateur doit activer à nouveau depuis les paramètres. L’application ne demande jamais la permission système au démarrage.
+
+La vérification s’exécute après authentification, en arrière-plan. Elle est dédupliquée par page et entre ouvertures rapprochées grâce au verrou partagé par les onglets et à un résultat valide pendant 45 secondes. Elle compare la permission, l’abonnement navigateur, la preuve locale, l’état Supabase et l’identifiant lu par le service worker. Un résultat réseau indéterminé conserve le consentement et l’abonnement. Un retour en ligne peut relancer une vérification en échec. Une page gardée en mémoire revérifie son abonnement à son retour au premier plan si le dernier contrôle remonte à au moins quinze minutes. La réparation automatique nécessite un navigateur qui fournit les verrous partagés. Sinon, proposer l’action explicite dans les paramètres.
+
+Une déconnexion explicite révoque la liaison locale et met le consentement en pause pour la session en cours. Une session authentifiée ultérieure du même compte peut le reprendre. Une perte de session au démarrage, une fermeture d’onglet ou un renouvellement de jeton ne suppriment pas l’abonnement. Lors d’un changement de compte, l’ancienne liaison est retirée et seul le consentement du nouveau compte est pris en compte.
+
+### Diagnostic de l’incident de novembre
+
+Le dépôt vidéo et la sélection des destinataires sont établis. La ligne de l’appareil initial n’est plus présente. L’ancien frontend appelait la désinscription dans des chemins de perte de session qui pouvaient être transitoires. Une désinscription locale pouvait rendre l’endpoint inutilisable ensuite. L’ancien dispatcher supprimait immédiatement la ligne sur une issue « expiré », notamment après HTTP 404 ou 410. La déconnexion explicite et le nettoyage des appareils désactivés pouvaient aussi contribuer à la disparition. L’état actuel ne permet pas de trancher entre ces chemins. Aucun élément ne confirme une invalidation spontanée par le fournisseur. La mise à jour ordinaire du service worker ne supprimait pas le cache dédié à la liaison.
+
+La migration `20261202112204_web_push_device_lifecycle.sql` conserve séparément les événements de cycle de vie pendant 30 jours avec le job `kc-web-push-lifecycle-cleanup`. La purge existante à sept jours des événements de livraison et des appareils désactivés reste applicable. Les enregistrements, renouvellements, révocations, issues de réparation et erreurs fournisseur sont corrélables par compte ou appareil. Aucune clé, preuve ou adresse push n’est stockée dans les diagnostics. Les vérifications réussies sans changement ne sont pas journalisées. HTTP 404 et 410 désactivent uniquement la révision de l’abonnement adressé. Les erreurs 429, 5xx, 401, 403 et réseau suivent les quatre tentatives bornées déjà en place, avec temporisation et prise en compte de `Retry-After` dans les limites existantes.
+
+Les journaux consultés pour le 26 novembre et le 1er décembre ne permettent pas d’attribuer la disparition de l’appareil. L’ancien dispatcher renvoyait directement l’issue « expiré » pour 404 et 410, avant son journal d’erreur HTTP.
+
+Pour examiner le cycle de vie d’un compte pilote depuis un accès administratif Supabase, sans lire d’adresse d’abonnement :
+
+```sql
+select at, device_id, kind, provider_status
+from private.web_push_lifecycle
+where user_id = '<UUID-du-compte-pilote>'
+  and at >= now() - interval '30 days'
+order by at desc;
+```
+
+### Déploiement et recette Android
+
+1. Vérifier la sauvegarde, l’historique Supabase et la disponibilité du groupe pilote. Appliquer uniquement la migration du cycle de vie. Vérifier les droits des RPC et la présence du nouveau job de purge. Conserver les préférences et la configuration VAPID existantes.
+2. Déployer l’Edge Function `web-push` puis publier le frontend, y compris le service worker et le bundle commun. Pendant l’intervalle entre migration et Edge Function, une réponse de l’ancien dispatcher sans révision ne peut plus invalider un appareil.
+3. Sur un Android de recette, activer les notifications dans Kinball Coach et recevoir le test. Fermer puis rouvrir l’application, y compris après un passage hors ligne et une mise à jour du site. Vérifier l’état actif sans nouvelle demande système. Reproduire sur **le seul abonnement de recette** une ligne Supabase manquante ou un endpoint expiré et contrôler le rétablissement puis la livraison.
+4. Tester un dépôt vidéo et une annotation, un message et une collecte. Désactiver volontairement, rouvrir et confirmer l’absence de réparation. Réactiver, puis vérifier qu’une déconnexion explicite et un changement de compte bloquent la réception de l’ancien compte. Revenir au compte pilote et vérifier la reprise après une nouvelle connexion.
+5. Pour suspendre les envois, utiliser le coupe-circuit existant. Si le frontend ou la fonction doivent être rétablis, conserver la migration additive et les diagnostics pour l’analyse de l’incident.

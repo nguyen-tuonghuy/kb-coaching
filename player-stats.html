@@ -249,7 +249,10 @@ async function loadGroup(groupId){
   const videosLink=$('#videosLink');if(videosLink)videosLink.href='videos.html'+q
 }
 async function init(){
-  const {data:{session}}=await db.auth.getSession();if(!session?.user){location.href='index.html';return}state.user=session.user;$('#cloudText').textContent='Synchronisé';
+  const {data:{session}}=await db.auth.getSession();if(!session?.user){location.href='index.html';return}state.user=session.user;
+  if(window.KinballWebPush)void window.KinballWebPush.reconcile(session.user.id,db);
+  else window.addEventListener('load',()=>window.KinballWebPush?.reconcile(session.user.id,db),{once:true});
+  $('#cloudText').textContent='Synchronisé';
   const requestedGroup=params.get('group'),requestedPlayer=params.get('player');
   if(requestedGroup&&requestedPlayer){
     const {data,error}=await db.rpc('get_player_portal_metrics',{p_group_id:requestedGroup,p_match_ids:null,p_scope:'all',p_player_id:requestedPlayer});
@@ -276,7 +279,7 @@ $('#selectAll').onclick=()=>{state.selected=state.matches.map(m=>m.id);renderMat
 $('#latest').onclick=()=>{state.selected=state.matches[0]?.id?[state.matches[0].id]:[];renderMatches();render().catch(showError)};
 $$('[data-scope]').forEach(b=>b.onclick=()=>{state.scope=b.dataset.scope;$$('[data-scope]').forEach(x=>x.classList.toggle('active',x===b));$('#restartField').classList.toggle('hidden',state.scope!=='restart');render().catch(showError)});
 $('#restart').onchange=e=>{state.restartLocation=e.target.value;render().catch(showError)};
-$('#logout').onclick=async()=>{if(!confirm('Voulez-vous vraiment vous déconnecter ?'))return;await window.KinballWebPush?.disconnect(db,state.user?.id);await db.auth.signOut();location.href='index.html'};
+$('#logout').onclick=async()=>{if(!confirm('Voulez-vous vraiment vous déconnecter ?'))return;if(await window.KinballWebPush?.disconnect(db,state.user?.id)===false){alert('Impossible de sécuriser la déconnexion des notifications. Réessaie.');return;}await db.auth.signOut();location.href='index.html'};
 document.addEventListener('click',e=>{
   const link=e.target.closest?.('#statsHomeLink');
   if(!link)return;

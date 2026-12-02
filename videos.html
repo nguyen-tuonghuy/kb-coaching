@@ -242,6 +242,8 @@ async function init(){
   if(!window.supabase)throw new Error('Supabase indisponible.');
   const {data:{session}}=await db.auth.getSession();
   if(!session?.user){location.href='index.html';return}
+  if(window.KinballWebPush)void window.KinballWebPush.reconcile(session.user.id,db);
+  else window.addEventListener('load',()=>window.KinballWebPush?.reconcile(session.user.id,db),{once:true});
   state.session=session;
   state.user=session.user;
   setCloud('Synchronisé',true);
@@ -822,7 +824,7 @@ $('#videosBackLink').onclick=e=>{
   returnFromVideoToHome();
 };
 $('#logout').onclick=()=>{
-  const signOut=async()=>{await window.KinballWebPush?.disconnect(db,state.user?.id);await db.auth.signOut();location.href='index.html'};
+  const signOut=async()=>{if(await window.KinballWebPush?.disconnect(db,state.user?.id)===false){alert('Impossible de sécuriser la déconnexion des notifications. Réessaie.');return;}await db.auth.signOut();location.href='index.html'};
   if(hasUnsharedSavedAnalysis()){guardAnalysisExit(signOut);return}
   if(confirm('Voulez-vous vraiment vous déconnecter ?'))signOut();
 };

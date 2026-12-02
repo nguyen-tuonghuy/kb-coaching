@@ -18,16 +18,18 @@ test('dispatcher authenticates cron and sends encrypted nonredirecting requests 
   };
   const to = suffix => 'https://fcm.googleapis.com/fcm/send/' + suffix;
   const job = (number, endpoint, send = true) => ({
-    endpoint, send, kind: 'message', event: '00000000-0000-4000-8000-00000000000' + number,
-    device: 'device', lease: 'lease', group: null, player: null, staff: false,
+    endpoint, send, kind: 'message', event: '00000000-0000-4000-8000-' + String(number).padStart(12,'0'),
+    device: 'device', lease: 'lease', group: null, player: null, staff: false, subscription_version: '12',
     p256dh: recipient.generateKeys().toString('base64url'), auth: randomBytes(16).toString('base64url'),
   });
   const jobs = [job(1, to('ok')), job(2, to('expired')), job(3, to('busy')),
     job(4, 'https://fcm.googleapis.com.attacker.test/evil'), job(5, to('disabled'), false),
-    job(6, to('../encoded')), job(7, to('linebreak\n'))];
+    job(6, to('../encoded')), job(7, to('linebreak\n')), job(8,to('missing')),
+    job(9,to('server-error')),job(10,to('vapid-401')),job(11,to('vapid-403')),job(12,to('timeout')),{...job(13,to('config-error')),p256dh:'invalid'}];
   let handler;
   const calls = [], results = [];
-  const providerStatus = { [to('ok')]: 201, [to('expired')]: 410, [to('busy')]: 429 };
+  const providerStatus = { [to('ok')]: 201, [to('expired')]: 410, [to('busy')]: 429, [to('missing')]:404,
+    [to('server-error')]:503, [to('vapid-401')]:401, [to('vapid-403')]:403, [to('timeout')]:0 };
   const code = stripTypeScriptTypes(source.replace(/^import .+;$/m, ''));
   vm.runInNewContext(code, {
     console: { warn() {}, error() {} }, webPush, Response, AbortSignal, Uint8Array, URL,
@@ -49,6 +51,7 @@ test('dispatcher authenticates cron and sends encrypted nonredirecting requests 
       assert.match(request.headers.Authorization, /^vapid /);
       assert.ok(request.body.byteLength > 80);
       assert.doesNotMatch(Buffer.from(request.body).toString(), /message|device/);
+      if (!providerStatus[url]) throw new Error('simulated timeout');
       return new Response(null, { status: providerStatus[url], headers: { 'Retry-After': '150' } });
     },
   });
@@ -59,9 +62,18 @@ test('dispatcher authenticates cron and sends encrypted nonredirecting requests 
     method: 'POST', headers: { authorization: 'Bearer ' + env.WEB_PUSH_DISPATCH_SECRET },
   }));
   assert.equal(response.status, 204);
-  assert.deepEqual(results.map(item => item.outcome), ['sent','expired','retry','expired','skip','expired','expired']);
+  assert.deepEqual(results.map(item => item.outcome), ['sent','expired','retry','skip','skip','skip','skip','expired','retry','retry','retry','retry','retry']);
   assert.equal(results[2].retry_after, 150);
-  assert.equal(calls.length, 7);
+  assert.equal(calls.length, 13);
+  assert.equal(results[1].provider_status,410);
+  assert.equal(results[7].provider_status,404);
+  assert.equal(results[8].provider_status,503);
+  assert.equal(results[9].provider_status,401);
+  assert.equal(results[10].provider_status,403);
+  assert.equal(results[11].detail,'provider_network');
+  assert.equal(results[12].detail,'provider_configuration');
+  assert.equal(results[3].detail,'invalid_endpoint');
+  assert.equal(results[1].subscription_version,'12');
 });
 
 
@@ -70,7 +82,7 @@ test('offline generator makes matching VAPID keys and a separate 256-bit Cron se
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const fields = new Map(['generate','status','public','private','dispatch','reveal'].map(id => [id, {}]));
   vm.runInNewContext(script, {
-    crypto: webcrypto, location: { protocol: 'file:' }, btoa,
+    crypto: webcrypto, window:{isSecureContext:true}, location: { protocol: 'file:' }, btoa,
     document: { getElementById: id => fields.get(id) },
   });
   await fields.get('generate').onclick();

@@ -293,7 +293,9 @@ app.$('#saveProfile').onclick=(ev)=>{
 
 app.$('#logout').onclick=async()=>{
   if(!confirm('Voulez-vous vraiment vous déconnecter ?'))return;
-  await window.KinballWebPush?.disconnect(app.db,app.currentUser?.id);
+  if(await window.KinballWebPush?.disconnect(app.db,app.currentUser?.id)===false){
+    alert('Impossible de sécuriser la déconnexion des notifications. Réessaie.');return;
+  }
   app.showSignedOut();
   await app.db.auth.signOut();
 };
