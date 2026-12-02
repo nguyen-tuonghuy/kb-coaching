@@ -16,12 +16,13 @@ const scope = 'https://test.example/kb-coaching/';
 test('service worker preserves activation, filters device and safely routes clicks', async () => {
   const handlers = {}, shown = [], focused = [], opened = [], deleted = [];
   let binding = device, windows = [];
+  const workerNavigator = {locks:{request:(_key,fn)=>fn()}};
   const registration = {
     scope, showNotification(title, options) { shown.push({ title, ...options }); },
   };
   vm.runInNewContext(source('service-worker.js'), {
     URL, URLSearchParams,
-    self: { addEventListener: (name, fn) => { handlers[name] = fn; }, registration, clients: { claim: async () => {} } },
+    self: { addEventListener: (name, fn) => { handlers[name] = fn; }, navigator:workerNavigator, registration, clients: { claim: async () => {} } },
     caches: {
       keys: async () => ['kinball-coach-old', 'kc-device-binding-v1'],
       delete: async key => deleted.push(key),
@@ -59,18 +60,27 @@ test('service worker preserves activation, filters device and safely routes clic
   binding = otherUser;
   await invoke('notificationclick', { notification: { ...shown[0], close() {} } });
   assert.deepEqual(focused, [target, collectionTarget, coachVideoTarget]);
+  binding = device;
+  delete workerNavigator.locks;
+  const before = shown.length;
+  await invoke('push', { data: { json: () => payload } });
+  assert.equal(shown.length,before);
+
 });
 
 function pushFixture(t) {
   const values = new Map(), rows = new Map(), rpcCalls = [], saved = [];
   let subscription = null, bound = '', permissionRequests = 0, unsubscribed = 0, created = 0;
   let sessionOwner = user, sessionId = 'session-1', unavailable = false, locks = Promise.resolve();
-  let subscriptionBlocked = false;
+  let heldRegister, failRegister = false;
+  const withLock = fn => {const work=locks.then(fn);locks=work.catch(()=>{});return work;};
+  let subscriptionBlocked = false, cacheFailure = false, deleteFailure = false, unsubscribeFailure = false, closeFailure = false;
+  const notices = [];
   const permission = { permission:'default', async requestPermission() {
     permissionRequests++; return (this.permission = 'granted');
   }};
   const registration = {
-    scope, active:true, getNotifications:async () => [],
+    scope, active:true, getNotifications:async () => {if(closeFailure)throw new Error("notices");return [...notices];},
     pushManager: {
       getSubscription:async () => subscription,
       subscribe:async () => {
@@ -83,7 +93,7 @@ function pushFixture(t) {
     subscription = {
       endpoint:'https://fcm.googleapis.com/fcm/send/demo-' + ++created,
       toJSON:() => ({keys:{p256dh:'public',auth:'auth'}}),
-      unsubscribe:async () => {subscription=null;unsubscribed++;return true;},
+      unsubscribe:async () => {if(unsubscribeFailure)throw new Error("unsubscribe");subscription=null;unsubscribed++;return true;},
     };
     return subscription;
   }
@@ -99,13 +109,20 @@ function pushFixture(t) {
     from:() => query,
     rpc(name,args) {
       rpcCalls.push({name,args});
-      const result = Promise.resolve().then(() => {
+      const result = Promise.resolve().then(async () => {
         if (unavailable) return {error:new Error('offline')};
         const key = 'B' + 'a'.repeat(86);
         const row = rows.get(args?.p_proof);
         if (name==='web_push_public_key') return {data:key};
         if (name==='web_push_device_state') return {data:{key,state:row?.state||'missing',id:row?.id,matches:row?.endpoint===args.p_endpoint}};
         if (name==='register_web_push') {
+          if (failRegister) return {error:{code:'23505'}};
+          if (heldRegister) {
+            const hold = heldRegister;
+            heldRegister = null;
+            hold.enter();
+            await hold.wait;
+          }
           const id = row?.id || (rows.size ? otherUser : device);
           rows.set(args.p_proof,{owner:args.p_owner,endpoint:args.p_endpoint,id,state:'active'});
           return {data:id};
@@ -134,14 +151,14 @@ function pushFixture(t) {
     Object.assign(w,{
       isSecureContext:true,PushManager:{},Notification:permission,Response,AbortSignal,
       caches:{open:async()=>({
-        put:async (_key,value)=>{bound=await value.text();},
+        put:async (_key,value)=>{if(cacheFailure)throw new Error("cache");bound=await value.text();},
         match:async()=>bound?new Response(bound):undefined,
-        delete:async()=>{bound='';},
+        delete:async()=>{if(cacheFailure || deleteFailure)throw new Error('cache');bound='';},
       })},
     });
     Object.defineProperty(w,'localStorage',{value:storage});
     Object.defineProperty(w.navigator,'serviceWorker',{value:{getRegistration:async()=>registration,register:async()=>({update:async()=>{}})}});
-    if(withLocks)Object.defineProperty(w.navigator,'locks',{value:{request(_name,fn){const work=locks.then(fn);locks=work.catch(()=>{});return work;}}});
+    if(withLocks)Object.defineProperty(w.navigator,'locks',{value:{request(_name,fn){return withLock(fn);}}});
     w.eval(source('js/pwa.js').replace("  const pushModule = () => import('./web-push-settings.js');",
       '  window.testLifecycle = lifecycle; const pushModule = async () => window.pushSettings;'));
     return {
@@ -154,12 +171,21 @@ function pushFixture(t) {
         assert.equal(button.disabled,false);
         await button.onclick();
       },
+      button:action=>dialog.querySelector(`[data-push-action="${action}"]`),
       status:()=>dialog.querySelector('[role=status]').textContent,
       local:()=>w.testLifecycle.storedDevice(),
     };
   }
   return {
-    browserTab,db,permission,rows,rpcCalls,saved,newSubscription,
+    browserTab,db,permission,rows,rpcCalls,saved,newSubscription,withLock,
+    conflictingEndpoint(value){failRegister=value;},
+    holdRegistration(){
+      let enter, release;
+      const entered = new Promise(resolve=>{enter=resolve;});
+      const wait = new Promise(resolve=>{release=resolve;});
+      heldRegister = {enter,wait};
+      return {entered,release};
+    },
     get subscription(){return subscription;},
     get bound(){return bound;},
     get unsubscribed(){return unsubscribed;},
@@ -169,6 +195,12 @@ function pushFixture(t) {
     loseSubscription(){subscription=null;},
     setSession(owner,id=sessionId){sessionOwner=owner;sessionId=id;},
     offline(value){unavailable=value;},
+    cacheFailure(value){cacheFailure=value;},
+    deleteFailure(value){deleteFailure=value;},
+    unsubscribeFailure(value){unsubscribeFailure=value;},
+    closeFailure(value){closeFailure=value;},
+    addNotice(){const notice={data:{device},close(){notices.splice(notices.indexOf(notice),1);}};notices.push(notice);},
+    get notices(){return notices.length;},
     needGesture(value){subscriptionBlocked=value;},
     registrations:()=>rpcCalls.filter(call=>call.name==='register_web_push').length,
   };
@@ -308,10 +340,15 @@ test('blocked permission and browsers without shared locks keep consent without 
   f.permission.permission='granted';
   f.rows.clear();
   const fallback=f.browserTab(false);
-  assert.equal(await fallback.reconcile(),'repair');
+  assert.equal(await fallback.reconcile(),'noLock');
   assert.equal(f.registrations(),1);
-  fallback.open();await settle();await fallback.click('enable');
-  assert.equal(f.registrations(),2);
+  fallback.open();await settle();
+  assert.equal(fallback.dialog.querySelector('[data-push-action=enable]').disabled,true);
+  // Even a handler invoked after the button was disabled cannot write a new binding.
+  await fallback.dialog.querySelector('[data-push-action=enable]').onclick();
+  await fallback.click('disable');
+  assert.equal(f.bound,'');
+  assert.equal(f.registrations(),1);
   assert.equal(f.created,1);
   assert.equal(f.permissionRequests,0);
 });
@@ -341,4 +378,220 @@ test('returning to a kept-alive page renews a browser-expired subscription witho
   assert.equal(f.created,2);
   assert.equal(f.unsubscribed,1);
   assert.equal(f.permissionRequests,0);
+});
+
+test('failed cache invalidation blocks logout even when unsubscribe succeeds',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  f.addNotice();
+  f.cacheFailure(true);
+  assert.equal(await browser.disconnect(),false);
+  assert.equal(f.unsubscribed,1);
+  assert.ok(browser.local()?.proof);
+  f.cacheFailure(false);
+  assert.equal(await browser.disconnect(),true);
+  assert.equal(f.bound,'');
+  assert.equal(f.notices,0);
+});
+
+test('a stale logout cannot touch the new account even after it has a new binding',async t=>{
+  const f=pushFixture(t), old=f.browserTab();
+  f.permission.permission='granted';
+  old.open();await settle();await old.click('enable');
+  f.setSession(otherUser,'session-other');
+  const current=f.browserTab();
+  await current.reconcile();
+  current.open(otherUser);await settle();await current.click('enable');
+  const expected=f.bound;
+  assert.equal(await old.disconnect(user),false);
+  await old.click('test');
+  assert.ok(!f.rpcCalls.some(call=>call.name==='test_web_push'));
+  assert.equal(f.bound,expected);
+  assert.equal(current.local().owner,otherUser);
+});
+
+test('logout is safe after local invalidation even if unsubscribe fails, then retries it',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  f.addNotice();
+  f.unsubscribeFailure(true);
+  assert.equal(await browser.disconnect(),true);
+  assert.equal(f.bound,'');
+  assert.equal(f.notices,0);
+  assert.equal(browser.local()?.cleanup,true);
+  f.unsubscribeFailure(false);
+  assert.equal(await f.browserTab().reconcile(),'disabled');
+  assert.equal(f.subscription,null);
+  assert.equal(browser.local(),null);
+});
+
+test('failed opt-out persists, is immediately retryable and resumes on startup',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  const proof=browser.local().proof;
+  f.cacheFailure(true);f.unsubscribeFailure(true);f.offline(true);
+  await browser.click('disable');
+  assert.match(browser.status(),/incomplète/);
+  assert.equal(browser.button('disable').disabled,false);
+  assert.equal(browser.button('enable').disabled,true);
+  assert.equal(browser.local().proof,proof);
+  assert.equal(f.rows.get(proof).state,'active');
+  assert.equal(await browser.disconnect(),false);
+  const reopened=f.browserTab();
+  reopened.open();await settle();
+  assert.match(reopened.status(),/incomplète/);
+  assert.equal(reopened.button('disable').disabled,false);
+  f.cacheFailure(false);f.unsubscribeFailure(false);
+  await reopened.click('disable');
+  assert.match(reopened.status(),/incomplète/);
+  assert.equal(reopened.local(),null);
+  assert.equal(f.bound,'');
+  f.offline(false);
+  assert.equal(await f.browserTab().reconcile(),'disabled');
+  assert.equal(f.rows.get(proof).state,'revoked');
+  assert.equal(f.registrations(),1);
+});
+
+test('an unknown historical disable preserves consent and needs confirmation',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  const proof=browser.local().proof;
+  f.rows.get(proof).state='unknown_disabled';
+  const next=f.browserTab();
+  next.w.Date.now=()=>Date.now()+60000;
+  next.open();await settle();
+  assert.match(next.status(),/motif inconnu/);
+  assert.equal(f.bound,'');
+  assert.equal(f.registrations(),1);
+  assert.equal(next.local().proof,proof);
+  await next.click('enable');
+  assert.notEqual(next.local().proof,proof);
+  assert.equal(f.created,2);
+  assert.equal(f.registrations(),2);
+});
+
+test('an endpoint uniqueness conflict waits for explicit renewal',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  f.conflictingEndpoint(true);
+  browser.open();await settle();await browser.click('enable');
+  assert.match(browser.status(),/déjà enregistré/);
+  assert.equal(f.bound,'');
+  assert.equal(await f.browserTab().reconcile(),'conflict');
+  assert.equal(f.registrations(),1);
+  f.conflictingEndpoint(false);
+  await browser.click('enable');
+  assert.equal(f.created,2);
+  assert.ok(f.bound);
+});
+
+test('activation cannot race disable when no shared lock exists',async t=>{
+  const f=pushFixture(t), previous=f.browserTab();
+  f.permission.permission='granted';
+  previous.open();await settle();await previous.click('enable');
+  const activation=f.browserTab(false), removal=f.browserTab(false);
+  activation.open();removal.open();await settle();
+  assert.equal(activation.button('enable').disabled,true);
+  await Promise.all([activation.button('enable').onclick(),removal.click('disable')]);
+  assert.equal(f.registrations(),1);
+  assert.equal(f.bound,'');
+  assert.equal(await f.browserTab().reconcile(),'disabled');
+});
+
+test('a late registration response cannot bind the former authenticated account',async t=>{
+  const f=pushFixture(t), previous=f.browserTab();
+  f.permission.permission='granted';
+  previous.open();await settle();
+  const hold=f.holdRegistration();
+  const activation=previous.click('enable');
+  await hold.entered;
+  f.setSession(otherUser,'session-other');
+  const current=f.browserTab();
+  const changed=current.reconcile();
+  hold.release();
+  await Promise.all([activation,changed]);
+  assert.equal(f.bound,'');
+  assert.equal(current.local(),null);
+  current.open(otherUser);await settle();await current.click('enable');
+  assert.equal(current.local().owner,otherUser);
+  assert.equal(await previous.disconnect(user),false);
+  assert.equal(f.bound,current.local().id);
+});
+
+test('logout closes displayed and in-flight pushes and rejects old pushes thereafter',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  const handlers={};
+  let release, enter, displayed=0;
+  const blocked=new Promise(resolve=>{release=resolve;});
+  const entered=new Promise(resolve=>{enter=resolve;});
+  vm.runInNewContext(source('service-worker.js'), {
+    URL,URLSearchParams,
+    self:{
+      addEventListener:(name,fn)=>{handlers[name]=fn;},
+      navigator:{locks:{request:(_key,fn)=>f.withLock(fn)}},
+      registration:{scope,async showNotification(){enter();await blocked;displayed++;f.addNotice();}},
+    },
+    caches:{open:async()=>({match:async()=>({text:async()=>f.bound})})},
+  });
+  const push=()=>{
+    let work;
+    handlers.push({data:{json:()=>({id:eventId,device,kind:'message',group})},waitUntil:value=>{work=value;}});
+    return work;
+  };
+  f.addNotice();
+  const receiving=push();
+  await entered;
+  const logout=browser.disconnect();
+  release();
+  await receiving;
+  assert.equal(await logout,true);
+  assert.equal(f.notices,0);
+  await push();
+  assert.equal(displayed,1);
+});
+
+test('logout retries closing notifications even after the binding is gone',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  f.addNotice();
+  f.closeFailure(true);
+  assert.equal(await browser.disconnect(),false);
+  assert.equal(f.bound,'');
+  assert.equal(f.notices,1);
+  assert.equal(browser.local()?.cleanup,true);
+  f.closeFailure(false);
+  assert.equal(await browser.disconnect(),true);
+  assert.equal(f.notices,0);
+});
+
+test('logout replaces an undeletable cache entry with a verified empty binding',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  f.addNotice();
+  f.deleteFailure(true);
+  assert.equal(await browser.disconnect(),true);
+  assert.equal(f.bound,'');
+  assert.equal(f.notices,0);
+});
+
+test('explicit logout can retire the binding after session expiration',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  f.permission.permission='granted';
+  browser.open();await settle();await browser.click('enable');
+  const proof=browser.local().proof;
+  f.setSession(null);
+  assert.equal(await browser.disconnect(user),true);
+  assert.equal(f.bound,'');
+  assert.equal(f.rows.get(proof).state,'active');
+  f.setSession(user,'session-later');
+  assert.equal(await f.browserTab().reconcile(),'active');
+  assert.equal(f.rows.get(proof).state,'revoked');
 });

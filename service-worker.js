@@ -39,7 +39,7 @@ async function pushBinding() {
 // Keep notification display and click routing ordered with explicit sign-out in other tabs.
 function pushDeviceLock(action) {
   const name = 'kc-web-push-device:' + new URL(self.registration.scope).pathname;
-  return self.navigator?.locks ? self.navigator.locks.request(name, action) : action();
+  return self.navigator?.locks ? self.navigator.locks.request(name, action) : Promise.resolve();
 }
 
 function pushDestination(data) {

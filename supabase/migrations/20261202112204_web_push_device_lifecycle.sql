@@ -18,10 +18,40 @@ create index web_push_lifecycle_retention on private.web_push_lifecycle(at);
 create index web_push_lifecycle_device_recent on private.web_push_lifecycle(device_id,kind,at);
 create index web_push_lifecycle_account_recent on private.web_push_lifecycle(user_id,kind,at);
 
+-- Keep a minimal, private reason after the seven-day purge. These fingerprints
+-- are used for matching only and are excluded from the diagnostic journal.
+create table private.web_push_retired_subscriptions (
+  user_id uuid not null references auth.users(id) on delete cascade,
+  proof_hash bytea not null,
+  endpoint_hash bytea,
+  reason text not null check (reason in ('revoked','provider_expired','unknown_disabled')),
+  retired_at timestamptz not null,
+  primary key(user_id,proof_hash)
+);
+alter table private.web_push_retired_subscriptions enable row level security;
+revoke all on private.web_push_retired_subscriptions from public,anon,authenticated;
+create index web_push_retired_subscriptions_retention on private.web_push_retired_subscriptions(retired_at);
+
+create function private.keep_web_push_retirement()
+returns trigger language plpgsql security definer set search_path='' as $$
+begin
+  if old.disabled_at > now()-interval '30 days' and exists(select 1 from auth.users where id=old.user_id) then
+    insert into private.web_push_retired_subscriptions(user_id,proof_hash,endpoint_hash,reason,retired_at)
+    values(old.user_id,sha256(convert_to(old.proof::text,'UTF8')),sha256(convert_to(old.endpoint,'UTF8')),
+      coalesce(old.disabled_reason,'unknown_disabled'),old.disabled_at)
+    on conflict(user_id,proof_hash) do update set endpoint_hash=excluded.endpoint_hash,
+      reason=excluded.reason,retired_at=excluded.retired_at;
+  end if;
+  return old;
+end $$;
+revoke all on function private.keep_web_push_retirement() from public,anon,authenticated;
+create trigger web_push_keep_retirement before delete on private.web_push_devices
+  for each row execute function private.keep_web_push_retirement();
+
 create or replace function public.register_web_push(
   p_owner uuid,p_proof uuid,p_endpoint text,p_p256dh text,p_auth text
 ) returns uuid language plpgsql security definer set search_path='' as $$
-declare uid uuid := auth.uid(); result uuid; current_device private.web_push_devices; changed boolean;
+declare uid uuid := auth.uid(); result uuid; current_device private.web_push_devices; changed boolean; retired private.web_push_retired_subscriptions;
 begin
   if uid is null or uid is distinct from p_owner then raise exception 'Connexion requise' using errcode='42501'; end if;
   if not private.web_push_rollout_allows(uid,statement_timestamp()) then
@@ -44,6 +74,14 @@ begin
       is distinct from (p_endpoint,p_p256dh,p_auth);
     if not changed then return current_device.id; end if;
   end if;
+  if current_device.id is null then
+    select * into retired from private.web_push_retired_subscriptions
+    where user_id=uid and proof_hash=sha256(convert_to(p_proof::text,'UTF8'))
+      and retired_at>now()-interval '30 days';
+    if found and (retired.reason<>'provider_expired' or retired.endpoint_hash=sha256(convert_to(p_endpoint,'UTF8'))) then
+      raise exception 'Appareil désactivé' using errcode='55000';
+    end if;
+  end if;
   if current_device.disabled_at is not null or current_device.id is null then
     if (select count(*) from private.web_push_devices where user_id=uid and disabled_at is null)>=10 then
       raise exception 'Limite de dix appareils atteinte' using errcode='54000';
@@ -57,33 +95,61 @@ begin
   else
     insert into private.web_push_devices(user_id,proof,endpoint,p256dh,auth_key)
       values(uid,p_proof,p_endpoint,p_p256dh,p_auth) returning id into result;
+    if retired.user_id is not null then
+      delete from private.web_push_retired_subscriptions
+      where user_id=uid and proof_hash=retired.proof_hash;
+    end if;
     insert into private.web_push_lifecycle(user_id,device_id,kind) values(uid,result,'registered');
   end if;
   return result;
+exception when unique_violation then
+  -- Keep the ownership constraint without exposing its endpoint or proof in the error detail.
+  raise exception 'Abonnement déjà enregistré' using errcode='23505';
 end $$;
 
 create or replace function public.disable_web_push(p_proof uuid)
 returns void language plpgsql security definer set search_path='' as $$
 declare uid uuid:=auth.uid(); affected uuid;
 begin
-  if uid is null then return; end if;
+  if uid is null or p_proof is null then return; end if;
   perform pg_advisory_xact_lock(hashtextextended(uid::text,7239));
   update private.web_push_devices set disabled_at=now(),disabled_reason='revoked',revision=revision+1
   where user_id=uid and proof=p_proof and
-    (disabled_at is null or disabled_reason='provider_expired') returning id into affected;
-  if found then insert into private.web_push_lifecycle(user_id,device_id,kind) values(uid,affected,'revoked'); end if;
+    (disabled_at is null or disabled_reason is distinct from 'revoked') returning id into affected;
+  if found then
+    insert into private.web_push_lifecycle(user_id,device_id,kind) values(uid,affected,'revoked');
+  elsif not exists(select 1 from private.web_push_devices where user_id=uid and proof=p_proof) then
+    update private.web_push_retired_subscriptions set reason='revoked',retired_at=now()
+    where user_id=uid and proof_hash=sha256(convert_to(p_proof::text,'UTF8'))
+      and (reason<>'revoked' or retired_at<=now()-interval '30 days');
+    if not exists(select 1 from private.web_push_retired_subscriptions
+                  where user_id=uid and proof_hash=sha256(convert_to(p_proof::text,'UTF8'))) then
+      -- Bound proof-only records while guarding against a late registration.
+      if (select count(*) from private.web_push_retired_subscriptions
+          where user_id=uid and endpoint_hash is null and retired_at>now()-interval '30 days')>=20 then
+        raise exception 'Limite de révocations sans appareil atteinte' using errcode='54000';
+      end if;
+      insert into private.web_push_retired_subscriptions(user_id,proof_hash,reason,retired_at)
+      values(uid,sha256(convert_to(p_proof::text,'UTF8')),'revoked',now());
+    end if;
+  end if;
 end $$;
 
 create function public.web_push_device_state(p_proof uuid,p_endpoint text)
 returns jsonb language sql stable security definer set search_path='' as $$
   select case when c.public_key is null then jsonb_build_object('state','unavailable')
-    else jsonb_build_object('state',case when d.id is null then 'missing'
-      when d.disabled_at is null then 'active'
-      when d.disabled_reason='provider_expired' then 'expired' else 'revoked' end,
-      'key',c.public_key,'id',d.id,'matches',d.endpoint=p_endpoint)
+    else jsonb_build_object('state',case when d.id is not null and d.disabled_at is null then 'active'
+      when coalesce(d.disabled_reason,r.reason)='provider_expired' then 'expired'
+      when coalesce(d.disabled_reason,r.reason)='revoked' then 'revoked'
+      when d.disabled_at is not null or r.reason='unknown_disabled' then 'unknown_disabled'
+      else 'missing' end,
+      'key',c.public_key,'id',d.id,'matches',case when d.id is not null then d.endpoint=p_endpoint
+        else r.endpoint_hash=sha256(convert_to(p_endpoint,'UTF8')) end)
     end
   from (select public.web_push_public_key() as public_key) c
   left join private.web_push_devices d on d.user_id=auth.uid() and d.proof=p_proof
+  left join private.web_push_retired_subscriptions r on d.id is null and r.user_id=auth.uid()
+    and r.proof_hash=sha256(convert_to(p_proof::text,'UTF8')) and r.retired_at>now()-interval '30 days'
 $$;
 
 -- An unsuccessful report also records that repair was attempted. Limit reports per account.
@@ -171,7 +237,8 @@ do $$
 begin
   if to_regclass('cron.job') is not null then
     perform cron.schedule('kc-web-push-lifecycle-cleanup','29 3 * * *',
-      'delete from private.web_push_lifecycle where at<now()-interval ''30 days''');
+      $job$delete from private.web_push_lifecycle where at<now()-interval '30 days';
+        delete from private.web_push_retired_subscriptions where retired_at<now()-interval '30 days';$job$);
   end if;
 end $$;
 

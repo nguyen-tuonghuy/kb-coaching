@@ -43,36 +43,71 @@
   let generation = 0;
   let observedAccount, observation, checked = false, lastCheck = 0;
 
+  const revocationKey = owner => intentKey(owner) + ':revoke';
+  const pendingRevocation = owner => read(revocationKey(owner));
+  const pendingCleanup = owner => {
+    const device = storedDevice();
+    return Boolean(pendingRevocation(owner) || (device?.owner === owner && device.cleanup));
+  };
+
+  async function flushRevocation(db, owner) {
+    const proof = owner && pendingRevocation(owner);
+    if (!proof) return true;
+    if (!db) return false;
+    try {
+      await sessionFor(db, owner);
+      const { error } = await db.rpc('disable_web_push', {p_proof:proof})
+        .abortSignal(AbortSignal.timeout(2000));
+      if (error) return false;
+      if (pendingRevocation(owner) === proof) write(revocationKey(owner),null);
+      return true;
+    } catch { return false; }
+  }
+
+  async function invalidateBinding() {
+    // A verified empty entry also works when deletion fails but writes still work.
+    try {
+      await binding(null);
+      if (!await getBinding()) return;
+    } catch { /* Retry with an empty entry. */ }
+    const cache = await caches.open(bindingCache);
+    await cache.put(bindingKey,new Response(''));
+    if (await getBinding()) throw new Error('Push binding still present');
+  }
+
+  async function retireDisplay(registration) {
+    if (typeof caches !== 'undefined') await invalidateBinding();
+    else if (registration || storedDevice()) throw new Error('Push cache unavailable');
+    const notices = await registration?.getNotifications();
+    for (const notice of notices || []) if (notice.data?.device) notice.close();
+    if (notices?.some(notice=>notice.data?.device) &&
+        (await registration.getNotifications()).some(notice=>notice.data?.device)) {
+      throw new Error('Push notifications still present');
+    }
+  }
+
   async function removeDevice(db, owner) {
     const device = storedDevice();
-    if (device && owner && device.owner !== owner) throw new Error('Push account changed');
-    const remote = async () => {
-      if (!db || !device) return false;
-      const { error } = await db.rpc('disable_web_push', { p_proof: device.proof })
-        .abortSignal(AbortSignal.timeout(2000));
-      if (error) throw error;
-      return true;
-    };
-    const closeAndUnsubscribe = async () => {
-      const registration = await navigator.serviceWorker?.getRegistration();
-      if (!registration) return true;
-      const close = async () => {
-        for (const notice of await registration.getNotifications?.() || []) if (notice.data?.device) notice.close();
-      };
-      const unsubscribe = async () => {
-        const subscription = await registration.pushManager?.getSubscription();
-        return !subscription || await subscription.unsubscribe() === true;
-      };
-      const [unsubscribed] = await Promise.allSettled([unsubscribe(), close()]);
-      return unsubscribed.status === 'fulfilled' && unsubscribed.value;
-    };
-    const locallyCleared = typeof caches === 'undefined' ? Promise.resolve(false) : binding(null).then(() => true);
-    const protections = await Promise.allSettled([locallyCleared, closeAndUnsubscribe(), remote()]);
-    // A server-side revocation alone cannot stop a push already queued on the device.
-    if (!protections.slice(0, 2).some(p => p.status === 'fulfilled' && p.value)) {
-      throw new Error('Push cleanup incomplete');
+    if (owner && device && device.owner !== owner) throw new Error('Push account changed');
+    const deviceOwner = device?.owner ?? owner;
+    if (device) {
+      if (!device.cleanup) {
+        write(revocationKey(device.owner),device.proof);
+        rememberDevice({...device,cleanup:true,checkedAt:0});
+      }
     }
-    rememberDevice(null);
+    const registration = await navigator.serviceWorker?.getRegistration();
+    const unsubscribe = async () => {
+      const subscription = await registration?.pushManager?.getSubscription();
+      return !subscription || await subscription.unsubscribe() === true;
+    };
+    const [local, unsubscribed, remote] = await Promise.allSettled([
+      retireDisplay(registration),unsubscribe(),flushRevocation(db,deviceOwner),
+    ]);
+    const safe = local.status === 'fulfilled';
+    const released = unsubscribed.status === 'fulfilled' && unsubscribed.value;
+    if (device && safe && released) rememberDevice(null);
+    return {safe,done:safe && released && remote.status === 'fulfilled' && remote.value};
   }
 
   async function sessionFor(db, owner) {
@@ -82,7 +117,7 @@
   }
 
   const lifecycle = { storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor,
-    getBinding, binding, deviceLock, removeDevice, generation: () => generation };
+    getBinding, binding, retireDisplay, deviceLock, removeDevice, pendingCleanup, flushRevocation, generation: () => generation };
   const pushModule = () => import('./web-push-settings.js');
 
   function observe(owner, db) {
@@ -111,27 +146,31 @@
         await sessionFor(db, owner);
         if (generation !== captured) return;
         rememberIntent(current.owner, intent(current.owner));
-        await removeDevice(null, current.owner);
+        const removed = await removeDevice(null,current.owner);
+        if (!removed.safe || storedDevice()) return 'cleanup';
       }
       if (generation !== captured) return;
       // Clearing site storage can leave a worker binding behind. Never adopt it.
       if (!storedDevice() && typeof caches !== 'undefined' && await getBinding().catch(() => true)) {
         await sessionFor(db, owner);
         if (generation !== captured) return;
-        await removeDevice(null);
+        if (!(await removeDevice(null)).done) return 'cleanup';
       }
-      if (!intent(owner).enabled) {
-        if (storedDevice()?.owner === owner) {
-          await sessionFor(db, owner);
+      if (!intent(owner).enabled || pendingCleanup(owner)) {
+        const device = storedDevice();
+        if (device?.owner === owner) {
+          await sessionFor(db,owner);
           if (generation !== captured) return;
-          await removeDevice(db, owner);
+          if (!(await removeDevice(db,owner)).done) return 'cleanup';
+        } else if (!await flushRevocation(db,owner)) {
+          return 'cleanup';
         }
-        return 'disabled';
+        if (!intent(owner).enabled) return 'disabled';
       }
       const result = await (await pushModule()).reconcileDevice(db, owner, lifecycle);
       return result;
     }).then(state => {
-      if (generation === captured) checked = state !== 'unknown' && state !== 'preparing';
+      if (generation === captured) checked = state !== 'unknown' && state !== 'preparing' && state !== 'cleanup';
       return state;
     }).catch(() => 'unknown').finally(() => {
       if (observation === work) observation = null;
@@ -142,19 +181,17 @@
 
   window.KinballWebPush = {
     async disconnect(db, owner) {
-      generation++;
-      checked = true;
       try {
         return await deviceLock(async () => {
-          const { data } = await db.auth.getSession().catch(() => ({data:null}));
+          const {data,error} = await db.auth.getSession();
           const session = data?.session;
-          const user = owner ?? session?.user?.id ?? storedDevice()?.owner;
-          if (user) {
-            const previous = intent(user);
-            rememberIntent(user, {...previous, paused:session?.user?.id === user ? marker(session) : storedDevice()?.sessionMarker || "unknown"});
-          }
-          await removeDevice(db);
-          return true;
+          const device = storedDevice();
+          if (error || !owner || (session && session.user?.id !== owner) ||
+              (device && device.owner !== owner)) return false;
+          generation++;
+          checked = false;
+          if (session) rememberIntent(owner,{...intent(owner),paused:marker(session)});
+          return (await removeDevice(session ? db : null,owner)).safe;
         });
       } catch {
         // Keep the authenticated session available to retry the privacy cleanup.

@@ -22,7 +22,7 @@ test('dispatcher authenticates cron and sends encrypted nonredirecting requests 
     device: 'device', lease: 'lease', group: null, player: null, staff: false, subscription_version: '12',
     p256dh: recipient.generateKeys().toString('base64url'), auth: randomBytes(16).toString('base64url'),
   });
-  const jobs = [job(1, to('ok')), job(2, to('expired')), job(3, to('busy')),
+  const jobs = [job(1, to('ok')), {...job(2, to('expired')),subscription_version:'11'}, job(3, to('busy')),
     job(4, 'https://fcm.googleapis.com.attacker.test/evil'), job(5, to('disabled'), false),
     job(6, to('../encoded')), job(7, to('linebreak\n')), job(8,to('missing')),
     job(9,to('server-error')),job(10,to('vapid-401')),job(11,to('vapid-403')),job(12,to('timeout')),{...job(13,to('config-error')),p256dh:'invalid'}];
@@ -73,7 +73,8 @@ test('dispatcher authenticates cron and sends encrypted nonredirecting requests 
   assert.equal(results[11].detail,'provider_network');
   assert.equal(results[12].detail,'provider_configuration');
   assert.equal(results[3].detail,'invalid_endpoint');
-  assert.equal(results[1].subscription_version,'12');
+  assert.equal(results[1].subscription_version,'11');
+  assert.equal(results[0].subscription_version,'12');
 });
 
 
