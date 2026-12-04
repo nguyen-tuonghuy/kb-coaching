@@ -46,6 +46,7 @@ async function loadVideoPage({client,url='https://local.test/videos.html?group=g
   const dom=new JSDOM(html,{url,runScripts:'outside-only',pretendToBeVisual:true,virtualConsole});
   const w=dom.window;
   w.supabase={createClient:()=>client};
+  w.structuredClone=structuredClone;
   w.alert=message=>alerts.push(String(message));
   w.confirm=()=>false;
   w.HTMLElement.prototype.scrollIntoView=()=>{};
@@ -60,6 +61,8 @@ async function loadVideoPage({client,url='https://local.test/videos.html?group=g
   w.requestAnimationFrame=callback=>{callback();return 1};
   w.cancelAnimationFrame=()=>{};
   const context=dom.getInternalVMContext();
+  const annotationPath=path.join(root,'js/video-annotations.js');
+  new vm.Script(fs.readFileSync(annotationPath,'utf8'),{filename:annotationPath}).runInContext(context);
   const source=[...w.document.querySelectorAll('script:not([src])')].map(script=>script.textContent).find(text=>text.includes("const SUPABASE_URL="));
   if(!source)throw new Error('Inline video application script not found');
   new vm.Script(source,{filename:path.join(root,'videos.html')}).runInContext(context);
