@@ -69,7 +69,7 @@
       </div>
       <div class="videoStage" id="videoStage">
         <video id="video" controls playsinline preload="metadata" crossorigin="anonymous"></video>
-        <canvas class="overlay" id="overlay"></canvas>
+        <canvas class="overlay" id="overlay" hidden></canvas>
       </div>
       <div class="controls">
         <div class="controlRow">
@@ -116,6 +116,11 @@
         </section>
 
         <div class="composer hidden" id="composer">
+          <div class="readonly hidden" id="legacyDrawing">
+            <p>Ancien repère. La capture d’origine reste la référence. Tu peux modifier le commentaire ou redessiner le repère sur la vidéo.</p>
+            <img class="noteThumb hidden" id="legacySnapshot" alt="Capture d’origine du repère">
+            <button type="button" class="ghost hidden" id="redrawLegacy">Redessiner sur la vidéo</button>
+          </div>
           <div class="tools">
             <label class="small" for="drawTool">Outil</label>
             <select id="drawTool">
@@ -169,6 +174,7 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="js/video-annotations.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
 const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
@@ -548,12 +554,11 @@ async function openVideo(videoId){
   const loadToken=++state.videoLoadToken;
 
   state.currentVideoId=videoId;
-  state.shapes=[];
+  resetDraft();
   state.proxyStreamUrl='';
   state.streamMode='worker';
   reviewDraft(item);
   setAnnotationMode(false);
-  drawOverlay();
 
   $('#playerTitle').textContent=item.title||item.file_name||'Lecture vidéo';
   $('#playerBox').classList.remove('hidden');
@@ -608,7 +613,6 @@ function closeVideo(){
 
   state.currentVideoId=null;
   state.notes=[];
-  state.shapes=[];
   state.streamMode='';
   state.proxyStreamUrl='';
 
@@ -617,76 +621,142 @@ function closeVideo(){
 }
 
 /* Annotations */
+const annotation = window.KinballVideoAnnotations;
+let canvasFrame = null, activePointer = null, legacyNote = null, redrawingLegacy = false, legacyOverlay = false;
+
 function setAnnotationMode(enabled){
   state.annotationMode=!!enabled && !!state.isCoach;
-  const overlay=$('#overlay'),button=$('#annotationModeBtn'),video=$('#video'),composer=$('#composer');
-  if(video){
-    video.controls=!state.annotationMode;
-    if(state.annotationMode)video.pause();
-  }
-  if(overlay){overlay.style.pointerEvents=state.annotationMode?'auto':'none';overlay.style.touchAction=state.annotationMode?'none':'auto';overlay.classList.toggle('annotationActive',state.annotationMode)}
-  if(button){
-    button.classList.toggle('active',state.annotationMode);
-    button.textContent=state.annotationMode?'✓ Annotation active':'✏️ Annoter / dessiner';
-  }
-  if(composer)composer.classList.toggle('hidden',!state.annotationMode);
-  if(!state.annotationMode){
-    state.activeShape=null;
-    drawOverlay();
-  }
+  const button=$('#annotationModeBtn'),video=$('#video'),composer=$('#composer');
+  video.controls=!state.annotationMode;
+  if(state.annotationMode)video.pause();
+  else cancelStroke();
+  updateDrawingTools();
+  button.classList.toggle('active',state.annotationMode);
+  button.textContent=state.annotationMode?'✓ Annotation active':'✏️ Annoter / dessiner';
+  composer.classList.toggle('hidden',!state.annotationMode);
+  syncCanvas();
 }
-function toggleAnnotationMode(){
-  setAnnotationMode(!state.annotationMode);
+function updateDrawingTools(){
+  const blocked=Boolean(legacyNote&&!redrawingLegacy);
+  $('#overlay').classList.toggle('annotationActive',state.annotationMode&&!blocked&&!legacyOverlay);
+  $('#drawTool').disabled=blocked;
+  $('#clearDrawing').disabled=blocked;
 }
-function canEdit(){return state.isCoach && state.annotationMode}
+function canDraw(){return state.isCoach&&state.annotationMode&&!legacyOverlay&&(!legacyNote||redrawingLegacy)}
+
 function syncCanvas(){
-  const v=$('#video'),c=$('#overlay'),r=v.getBoundingClientRect();if(!r.width||!r.height)return;
-  const dpr=window.devicePixelRatio||1;c.width=Math.round(r.width*dpr);c.height=Math.round(r.height*dpr);c.style.width=r.width+'px';c.style.height=r.height+'px';
-  const ctx=c.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);drawOverlay();
-}
-function point(e){const c=$('#overlay'),r=c.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}}
-function drawShape(ctx,s,w,h){
-  ctx.save();ctx.strokeStyle=s.color||'#ff4d4f';ctx.fillStyle=s.color||'#ff4d4f';ctx.lineWidth=s.width||4;ctx.lineCap='round';ctx.lineJoin='round';
-  if(s.tool==='pen'){const pts=s.points||[];if(pts.length>1){ctx.beginPath();ctx.moveTo(pts[0].x*w,pts[0].y*h);for(let i=1;i<pts.length;i++)ctx.lineTo(pts[i].x*w,pts[i].y*h);ctx.stroke()}}
-  else if(s.tool==='line'||s.tool==='arrow'){const x1=s.x1*w,y1=s.y1*h,x2=s.x2*w,y2=s.y2*h;ctx.beginPath();ctx.moveTo(x1,y1);ctx.lineTo(x2,y2);ctx.stroke();if(s.tool==='arrow'){const a=Math.atan2(y2-y1,x2-x1),z=Math.max(12,(s.width||4)*3);ctx.beginPath();ctx.moveTo(x2,y2);ctx.lineTo(x2-z*Math.cos(a-Math.PI/6),y2-z*Math.sin(a-Math.PI/6));ctx.lineTo(x2-z*Math.cos(a+Math.PI/6),y2-z*Math.sin(a+Math.PI/6));ctx.closePath();ctx.fill()}}
-  else if(s.tool==='circle'){const x1=s.x1*w,y1=s.y1*h,x2=s.x2*w,y2=s.y2*h;ctx.beginPath();ctx.ellipse((x1+x2)/2,(y1+y2)/2,Math.max(Math.abs(x2-x1)/2,1),Math.max(Math.abs(y2-y1)/2,1),0,0,Math.PI*2);ctx.stroke()}
-  ctx.restore()
-}
-function drawOverlay(extra=null){const c=$('#overlay');if(!c)return;const ctx=c.getContext('2d'),w=c.clientWidth,h=c.clientHeight;ctx.clearRect(0,0,w,h);[...state.shapes,...(extra?[extra]:[])].forEach(s=>drawShape(ctx,s,w,h))}
-function pointerDown(e){if(!canEdit())return;e.preventDefault();e.stopPropagation();$('#video').pause();const p=point(e),tool=$('#drawTool').value;if(tool==='pen')state.activeShape={tool,color:'#ff4d4f',width:4,points:[p]};else state.activeShape={tool,color:'#ff4d4f',width:4,x1:p.x,y1:p.y,x2:p.x,y2:p.y};e.target.setPointerCapture?.(e.pointerId);drawOverlay(state.activeShape)}
-function pointerMove(e){if(!canEdit()||!state.activeShape)return;e.preventDefault();e.stopPropagation();const p=point(e);if(state.activeShape.tool==='pen')state.activeShape.points.push(p);else{state.activeShape.x2=p.x;state.activeShape.y2=p.y}drawOverlay(state.activeShape)}
-function pointerUp(e){if(!canEdit()||!state.activeShape)return;e.preventDefault();e.stopPropagation();const s=state.activeShape;state.activeShape=null;if(s.tool!=='pen'||(s.points||[]).length>1)state.shapes.push(s);drawOverlay();e.target.releasePointerCapture?.(e.pointerId)}
-function clearDrawing(){
-  state.shapes=[];
-  state.activeShape=null;
-  const c=$('#overlay');
-  if(c){
-    const ctx=c.getContext('2d');
-    ctx.save();
-    ctx.setTransform(1,0,0,1,0,0);
-    ctx.clearRect(0,0,c.width,c.height);
-    ctx.restore();
-  }
+  const video=$('#video'),canvas=$('#overlay'),box=video.getBoundingClientRect();
+  const css=getComputedStyle(video);
+  const layoutWidth=parseFloat(css.width),layoutHeight=parseFloat(css.height);
+  canvasFrame=box.width&&box.height?annotation.imageRect(layoutWidth,layoutHeight,video.videoWidth,video.videoHeight,
+    legacyOverlay?'fill':css.objectFit,css.objectPosition):null;
+  canvas.hidden=!canvasFrame;
+  if(!canvasFrame)return;
+  const {left,top,width,height}=canvasFrame;
+  const dpr=window.devicePixelRatio||1;
+  // Positionner en pixels CSS et dimensionner le bitmap selon le rectangle écran.
+  const pixelWidth=Math.max(1,Math.round(width*box.width/layoutWidth*dpr));
+  const pixelHeight=Math.max(1,Math.round(height*box.height/layoutHeight*dpr));
+  if(canvas.width!==pixelWidth)canvas.width=pixelWidth;
+  if(canvas.height!==pixelHeight)canvas.height=pixelHeight;
+  Object.assign(canvas.style,{left:left+'px',top:top+'px',width:width+'px',height:height+'px'});
   drawOverlay();
 }
+function drawOverlay(){
+  if(!canvasFrame)return;
+  const canvas=$('#overlay'),ctx=canvas.getContext('2d'),{width,height}=canvasFrame;
+  ctx.setTransform(canvas.width/width,0,0,canvas.height/height,0,0);
+  ctx.clearRect(0,0,width,height);
+  for(const shape of state.shapes)annotation.drawShape(ctx,shape,width,height,legacyOverlay);
+  if(state.activeShape)annotation.drawShape(ctx,state.activeShape,width,height);
+}
+function cancelStroke(){
+  activePointer=null;
+  state.activeShape=null;
+}
+function pointerDown(e){
+  if(!canDraw()||activePointer!==null||e.button!==0||e.isPrimary===false)return;
+  const p=annotation.point(e.currentTarget.getBoundingClientRect(),e.clientX,e.clientY);
+  if(!p)return;
+  e.preventDefault();
+  $('#video').pause();
+  const tool=$('#drawTool').value;
+  activePointer=e.pointerId;
+  state.activeShape=tool==='pen'?{tool,points:[p]}:{tool,x1:p.x,y1:p.y,x2:p.x,y2:p.y};
+  e.currentTarget.setPointerCapture(e.pointerId);
+  drawOverlay();
+}
+function extendStroke(e){
+  const p=annotation.point(e.currentTarget.getBoundingClientRect(),e.clientX,e.clientY,true);
+  if(!p)return;
+  const shape=state.activeShape;
+  if(shape.tool==='pen'){
+    const last=shape.points.at(-1);
+    if(p.x!==last.x||p.y!==last.y)shape.points.push(p);
+  }else{
+    shape.x2=p.x;
+    shape.y2=p.y;
+  }
+}
+function pointerMove(e){
+  if(e.pointerId!==activePointer)return;
+  e.preventDefault();
+  extendStroke(e);
+  drawOverlay();
+}
+function finishStroke(e){
+  if(e.pointerId!==activePointer)return;
+  const shape=state.activeShape;
+  if(e.type==='pointerup'){
+    e.preventDefault();
+    extendStroke(e);
+    if(shape.tool!=='pen'||shape.points.length>1)state.shapes.push(shape);
+  }
+  cancelStroke();
+  drawOverlay();
+}
+function clearDrawing(){
+  state.shapes=[];
+  cancelStroke();
+  if(legacyOverlay){
+    legacyOverlay=false;
+    updateDrawingTools();
+    syncCanvas();
+  }else drawOverlay();
+}
+function showLegacyNote(note){
+  legacyNote=note;
+  redrawingLegacy=false;
+  $('#legacyDrawing').classList.toggle('hidden',!note);
+  const snapshot=$('#legacySnapshot');
+  snapshot.classList.toggle('hidden',!note?.snapshot_data_url);
+  if(note?.snapshot_data_url)snapshot.src=note.snapshot_data_url;
+  else snapshot.removeAttribute('src');
+  $('#redrawLegacy').classList.toggle('hidden',!note||!!note.drawing_data?.version);
+  updateDrawingTools();
+}
 function resetDraft(){
+  showLegacyNote(null);
   clearDrawing();
   state.editingNoteId=null;
   $('#noteText').value='';
   $('#noteStatus').textContent='';
   $('#saveNote').textContent='Ajouter le repère';
 }
-
-function drawShapesOnCanvas(ctx,shapes,w,h){(shapes||[]).forEach(s=>drawShape(ctx,s,w,h))}
-function captureComposite(){
-  const v=$('#video');if(!v.videoWidth||!v.videoHeight)return null;
+function captureComposite(shapes){
+  const v=$('#video');if(!v.videoWidth||!v.videoHeight||v.readyState<2||v.seeking)return null;
   const maxW=560,scale=Math.min(1,maxW/v.videoWidth),w=Math.round(v.videoWidth*scale),h=Math.round(v.videoHeight*scale);
-  const c=document.createElement('canvas');c.width=w;c.height=h;const ctx=c.getContext('2d');ctx.drawImage(v,0,0,w,h);drawShapesOnCanvas(ctx,state.shapes,w,h);return c.toDataURL('image/jpeg',.82)
+  const c=document.createElement('canvas');
+  c.width=w;c.height=h;
+  const ctx=c.getContext('2d');
+  ctx.drawImage(v,0,0,w,h);
+  for(const shape of shapes)annotation.drawShape(ctx,shape,w,h);
+  return c.toDataURL('image/jpeg',.82);
 }
 
 async function loadNotes(videoId,loadToken=null){
   if(videoId!==state.currentVideoId)return;
-  state.shapes=[];drawOverlay();resetDraft();
+  resetDraft();
   const item=state.videos.find(v=>v.id===videoId),list=$('#noteList');
   $('#composer').classList.add('hidden');
   $('#annotationModeBtn').classList.toggle('hidden',!state.isCoach);
@@ -724,12 +794,17 @@ function openNote(id){
   const n=state.notes.find(x=>x.id===id),v=$('#video');if(!n)return;
   v.pause();
   v.currentTime=(Number(n.note_time_ms)||0)/1000;
-  state.shapes=Array.isArray(n.drawing_data)?n.drawing_data:[];
-  drawOverlay();
-  if(state.isCoach)$('#noteText').value=n.note_text||'';
+  resetDraft();
+  setAnnotationMode(false);
+  const imageDrawing=annotation.isImageDrawing(n.drawing_data);
+  legacyOverlay=!imageDrawing&&!n.snapshot_data_url&&Array.isArray(n.drawing_data)&&n.drawing_data.length>0;
+  state.shapes=imageDrawing?structuredClone(n.drawing_data.shapes):legacyOverlay?structuredClone(n.drawing_data):[];
+  updateDrawingTools();
+  syncCanvas();
 
   const meta=$('#notePopupMeta'),imageWrap=$('#notePopupImageWrap'),text=$('#notePopupText'),backdrop=$('#notePopupBackdrop');
   meta.innerHTML=`<span class="noteTime">${formatTime((Number(n.note_time_ms)||0)/1000)}</span>${n.author_name?`<span class="small">${escapeHtml(n.author_name)}</span>`:''}<span class="small">${formatDate(n.created_at)}</span>`;
+  if(legacyOverlay)meta.insertAdjacentHTML('beforeend','<span class="small">Ancien dessin affiché selon le lecteur actuel.</span>');
   imageWrap.innerHTML=n.snapshot_data_url
     ? `<img class="notePopupImage" src="${n.snapshot_data_url}" alt="Capture annotée du repère">`
     : `<div class="notePopupNoImage">Aucune capture d’image pour ce repère.</div>`;
@@ -752,46 +827,53 @@ function editNote(id){
   v.pause();
   v.currentTime=(Number(n.note_time_ms)||0)/1000;
 
+  resetDraft();
   state.editingNoteId=n.id;
-  state.shapes=Array.isArray(n.drawing_data)?JSON.parse(JSON.stringify(n.drawing_data)):[];
-  state.activeShape=null;
+  if(annotation.isImageDrawing(n.drawing_data))state.shapes=structuredClone(n.drawing_data.shapes);
+  else showLegacyNote(n);
 
   $('#noteText').value=n.note_text||'';
   $('#noteStatus').textContent='Modification du repère existant.';
   $('#saveNote').textContent='Enregistrer les modifications';
 
   setAnnotationMode(true);
-  syncCanvas();
   $('#composer').scrollIntoView({behavior:'smooth',block:'center'});
 }
 async function deleteNote(id){if(!confirm('Supprimer ce repère ?'))return;const {error}=await db.rpc('delete_player_video_note',{p_group_id:state.groupId,p_note_id:id});if(error){alert(errorText(error));return}await loadNotes(state.currentVideoId)}
 async function saveNote(){
-  if(!state.isCoach||!state.currentVideoId)return;
+  if(!state.isCoach||!state.currentVideoId||legacyOverlay)return;
   const text=$('#noteText').value.trim(),st=$('#noteStatus'),v=$('#video');
-  if(!text&&!state.shapes.length){st.textContent='Ajoute un commentaire ou un dessin.';return}
-  const editingId=state.editingNoteId;
+  const original=legacyNote&&!redrawingLegacy?legacyNote:null;
+  if(!text&&!state.shapes.length&&!original?.snapshot_data_url&&!original?.drawing_data?.length){
+    st.textContent='Ajoute un commentaire ou un dessin.';return;
+  }
+  if(redrawingLegacy&&!state.shapes.length){
+    st.textContent='Dessine le nouveau repère avant de remplacer l’original.';return;
+  }
+  const editingId=state.editingNoteId,videoId=state.currentVideoId;
   st.textContent=editingId?'Enregistrement des modifications…':'Enregistrement…';
   v.pause();
   try{
-    const snapshot=captureComposite();
+    const snapshot=original?original.snapshot_data_url:captureComposite(state.shapes);
+    if(!original&&state.shapes.length&&!snapshot){
+      st.textContent='Attends que l’image vidéo soit prête avant d’enregistrer le repère.';return;
+    }
     const payload={
       p_group_id:state.groupId,
-      p_note_time_ms:Math.round((v.currentTime||0)*1000),
+      p_note_time_ms:original?original.note_time_ms:Math.round((v.currentTime||0)*1000),
       p_note_text:text||null,
       p_snapshot_data_url:snapshot||null,
-      p_drawing_data:state.shapes
+      p_drawing_data:original?original.drawing_data:annotation.encode(state.shapes)
     };
     const {error}=editingId
       ? await db.rpc('update_player_video_note',{...payload,p_note_id:editingId})
-      : await db.rpc('add_player_video_note',{...payload,p_video_id:state.currentVideoId});
+      : await db.rpc('add_player_video_note',{...payload,p_video_id:videoId});
     if(error)throw error;
+    if(videoId!==state.currentVideoId)return;
     resetDraft();
     st.textContent=editingId?'Repère modifié.':'Repère ajouté.';
     setAnnotationMode(false);
-    // Efface immédiatement le dessin enregistré de la vidéo.
-    clearDrawing();
-    requestAnimationFrame(()=>clearDrawing());
-    await loadNotes(state.currentVideoId);
+    await loadNotes(videoId);
     if(currentVideo()?.status==='reviewed')setAnalysisMessage(`Repère ${editingId?'modifié':'ajouté'} et visible par ${playerFirstName()}.`,'ok');
   }catch(e){st.textContent=errorText(e);console.error(e)}
 }
@@ -832,11 +914,24 @@ $('#syncBtn').onclick=()=>syncDrive().catch(e=>setStatus(errorText(e),'error'));
 $('#uploadBtn').onclick=uploadVideo;
 $('#closePlayer').onclick=()=>guardAnalysisExit(closeVideo);$('#prevFrame').onclick=()=>step(-1);$('#nextFrame').onclick=()=>step(1);$('#playPause').onclick=togglePlay;
 $$('[data-rate]').forEach(b=>b.onclick=()=>setRate(Number(b.dataset.rate)));
-$('#video').addEventListener('timeupdate',updateTime);$('#video').addEventListener('loadedmetadata',()=>{updateTime();syncCanvas()});$('#video').addEventListener('loadeddata',syncCanvas);$('#video').addEventListener('seeked',syncCanvas);$('#video').addEventListener('ratechange',updateRate);
-$('#overlay').addEventListener('pointerdown',pointerDown,{passive:false});$('#overlay').addEventListener('pointermove',pointerMove,{passive:false});$('#overlay').addEventListener('pointerup',pointerUp,{passive:false});$('#overlay').addEventListener('pointercancel',pointerUp,{passive:false});$('#overlay').addEventListener('pointerleave',pointerUp,{passive:false});
-$('#annotationModeBtn').onclick=toggleAnnotationMode;
+$('#video').addEventListener('timeupdate',updateTime);
+$('#video').addEventListener('loadedmetadata',()=>{updateTime();syncCanvas()});
+$('#video').addEventListener('resize',syncCanvas);
+$('#video').addEventListener('emptied',syncCanvas);
+$('#video').addEventListener('ratechange',updateRate);
+$('#overlay').addEventListener('pointerdown',pointerDown);
+$('#overlay').addEventListener('pointermove',pointerMove);
+for(const event of ['pointerup','pointercancel','lostpointercapture'])$('#overlay').addEventListener(event,finishStroke);
+$('#annotationModeBtn').onclick=()=>setAnnotationMode(!state.annotationMode);
 $('#closeNotePopup').onclick=closeNotePopup;
 $('#notePopupBackdrop').onclick=e=>{if(e.target===$('#notePopupBackdrop'))closeNotePopup()};
+$('#redrawLegacy').onclick=()=>{
+  redrawingLegacy=true;
+  $('#redrawLegacy').classList.add('hidden');
+  $('#noteStatus').textContent='Le dessin d’origine sera remplacé à l’enregistrement.';
+  clearDrawing();
+  updateDrawingTools();
+};
 $('#clearDrawing').onclick=clearDrawing;$('#newNote').onclick=resetDraft;$('#saveNote').onclick=saveNote;
 $('#analysisReviewText').addEventListener('input',()=>{const video=currentVideo();if(video)state.reviewDrafts[video.id]=$('#analysisReviewText').value});
 $('#shareAnalysisBtn').onclick=()=>saveAnalysisReview(state.currentVideoId,{publish:true});
@@ -845,6 +940,7 @@ $('#analysisDialogPrimary').onclick=()=>closeAnalysisDialog('primary');
 $('#analysisDialogSecondary').onclick=()=>closeAnalysisDialog('secondary');
 $('#analysisDialogCancel').onclick=()=>closeAnalysisDialog('cancel');
 $('#analysisDialogBackdrop').onclick=e=>{if(e.target===$('#analysisDialogBackdrop'))closeAnalysisDialog('cancel')};
+if(window.ResizeObserver)new ResizeObserver(syncCanvas).observe($('#video'));
 window.addEventListener('resize',syncCanvas);
 document.addEventListener('keydown',e=>{
   if(!$('#analysisDialogBackdrop').classList.contains('hidden')){

@@ -221,12 +221,10 @@ test('le streaming, les contrôles et l éditeur de repères restent opérationn
   ui.$('#annotationModeBtn').click();
   assert.equal(ui.evaluate('state.annotationMode'),true);
   assert.equal(video.controls,false);
-  assert.equal(ui.$('#overlay').style.pointerEvents,'auto');
-  assert.equal(ui.$('#overlay').style.touchAction,'none');
+  assert.equal(ui.$('#overlay').classList.contains('annotationActive'),true);
   ui.$('#annotationModeBtn').click();
   assert.equal(video.controls,true);
-  assert.equal(ui.$('#overlay').style.pointerEvents,'none');
-  assert.equal(ui.$('#overlay').style.touchAction,'auto');
+  assert.equal(ui.$('#overlay').classList.contains('annotationActive'),false);
   ui.$('#annotationModeBtn').click();
   assert.equal(video.controls,false);
   assert.equal(video.currentTime,1.2);
@@ -234,11 +232,31 @@ test('le streaming, les contrôles et l éditeur de repères restent opérationn
   assert.equal(video.getAttribute('src'),source);
   assert.equal(reloads,0);
   assert.deepEqual(JSON.parse(ui.evaluate('JSON.stringify(state.shapes)')),drawing);
+  Object.defineProperties(video,{videoWidth:{value:180},videoHeight:{value:320},readyState:{value:2}});
   ui.$('#noteText').value='Repère avec dessin';
   await ui.evaluate('saveNote()');
   assert.equal(store.notes.length,1);
-  assert.equal(store.notes[0].drawing_data.length,1);
+  assert.deepEqual(clone(store.notes[0].drawing_data),{version:2,shapes:drawing});
   assert.equal(ui.evaluate('state.annotationMode'),false);
   assert.equal(video.controls,true);
   assert.equal(ui.evaluate('state.shapes.length'),0);
+});
+
+test('un ancien dessin sans JPEG reste lisible et ses coordonnées restent inchangées',async t=>{
+  const drawing=[{tool:'line',width:4,x1:.2,y1:.3,x2:.8,y2:.7}];
+  const store=makeStore({status:'reviewed',notes:[{
+    id:'old',note_time_ms:500,note_text:'Ancien',drawing_data:drawing,snapshot_data_url:null,author_user_id:'coach-1'
+  }]});
+  const player=await setupPlayer(t,store);
+  player.$('[data-open-note="old"]').click();
+  assert.match(player.$('#notePopupMeta').textContent,/lecteur actuel/);
+  assert.deepEqual(clone(player.evaluate('state.shapes')),drawing);
+  const coach=await setupCoach(t,store);
+  coach.$('[data-edit-note="old"]').click();
+  assert.equal(coach.$('#drawTool').disabled,true);
+  coach.$('#noteText').value='Commentaire corrigé';
+  await coach.evaluate('saveNote()');
+  assert.deepEqual(clone(store.notes[0].drawing_data),drawing);
+  assert.equal(store.notes[0].snapshot_data_url,null);
+  assert.equal(store.notes[0].note_time_ms,500);
 });
