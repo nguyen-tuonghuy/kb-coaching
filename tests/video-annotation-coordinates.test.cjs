@@ -208,8 +208,9 @@ test('Chromium keeps a real portrait video marker aligned through save, resize, 
     await page.waitForFunction(()=>!document.querySelector('#video').seeking);
     await page.locator('#saveNote').click();
     await page.waitForFunction(()=>window.noteFixture.notes[0]?.note_text==='Revu');
-    note=await page.evaluate(()=>window.noteFixture.notes[0]);
-    assert.ok((await sample(page,note.snapshot_data_url,282,163,3)).some(red));
+    const edited=await page.evaluate(()=>window.noteFixture.notes[0]);
+    assert.deepEqual(edited,{...note,note_text:'Revu'});
+    note=edited;
   } finally {await context.close();}
   const mobile = await openPlayer(browser,{...devices['Pixel 7']},{player:true,notes:[note]});
   try {

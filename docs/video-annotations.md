@@ -4,6 +4,6 @@ Les nouveaux repères stockent `drawing_data` sous la forme `{"version":2,"shape
 
 Les anciens repères utilisent un tableau. Quand leur JPEG est disponible, celui-ci reste la référence dans **Ouvrir le repère**. Sans JPEG, le lecteur peut afficher le dessin selon l’ancien référentiel afin de permettre sa consultation. Le repère indique alors que ce rendu dépend du lecteur courant. Les dimensions du lecteur lors de la création sont inconnues.
 
-Le bouton **Modifier** permet d’enregistrer le commentaire d’un ancien repère en conservant sa capture, son horodatage et son dessin. Pour le corriger, le coach peut choisir **Redessiner sur la vidéo**. L’enregistrement remplace alors le dessin et la capture du repère sélectionné. Quitter cette édition conserve le repère stocké.
+Le bouton **Modifier** permet d’enregistrer le commentaire d’un repère en conservant exactement sa capture, son horodatage et son dessin, même si l’image vidéo est temporairement indisponible. Pour corriger un ancien dessin, le coach peut choisir **Redessiner sur la vidéo**. L’enregistrement remplace alors le dessin et la capture du repère sélectionné. Quitter cette édition conserve le repère stocké.
 
 Les RPC transmettent le JSON sans conversion. Un ancien frontend peut encore consulter la capture JPEG d’un nouveau repère. La superposition de ces nouveaux repères nécessite le frontend qui comprend la version 2.

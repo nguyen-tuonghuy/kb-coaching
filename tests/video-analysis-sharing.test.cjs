@@ -172,7 +172,7 @@ test('une vidéo reviewed historique reste partagée même sans commentaire',asy
 });
 
 test('après publication, un nouveau repère est immédiatement visible au joueur',async t=>{
-  const store=makeStore({status:'reviewed',notes:[{id:'n1',note_time_ms:0,note_text:'Initial',drawing_data:[],created_at:'2026-10-01T10:00:00Z'}]});
+  const store=makeStore({status:'reviewed',notes:[{id:'n1',note_time_ms:0,note_text:'Initial',drawing_data:[],author_user_id:'coach-1',created_at:'2026-10-01T10:00:00Z'}]});
   const coach=await setupCoach(t,store);
   coach.$('#noteText').value='Ajout publié';
   await coach.evaluate('saveNote()');
@@ -182,7 +182,7 @@ test('après publication, un nouveau repère est immédiatement visible au joueu
   assert.match(player.$('#noteList').textContent,/Initial/);
   assert.match(player.$('#noteList').textContent,/Ajout publié/);
 
-  coach.evaluate('state.editingNoteId="n1"');
+  coach.$('[data-edit-note="n1"]').click();
   coach.$('#noteText').value='Initial modifié';
   await coach.evaluate('saveNote()');
   coach.w.confirm=()=>true;
@@ -259,4 +259,52 @@ test('un ancien dessin sans JPEG reste lisible et ses coordonnées restent incha
   assert.deepEqual(clone(store.notes[0].drawing_data),drawing);
   assert.equal(store.notes[0].snapshot_data_url,null);
   assert.equal(store.notes[0].note_time_ms,500);
+});
+
+test('modifier seulement un commentaire V2 conserve exactement le JPEG, le dessin et la date du repère',async t=>{
+  const shape={tool:'line',x1:.25,y1:.25,x2:.75,y2:.75};
+  for(const [shapes,readyState] of [[[],1],[[shape],1],[[shape],2]]){
+    const original={
+      id:'v2',note_time_ms:500,note_text:'Initial',drawing_data:{version:2,shapes},
+      snapshot_data_url:'data:image/jpeg;base64,ZXhpc3Rpbmc=',author_user_id:'coach-1'
+    };
+    const store=makeStore({status:'reviewed',notes:[original]});
+    const ui=await setupCoach(t,store);
+    const video=ui.$('#video');
+    Object.defineProperties(video,{videoWidth:{value:180},videoHeight:{value:320},readyState:{value:readyState}});
+    ui.$('[data-edit-note="v2"]').click();
+    video.currentTime=1.5;
+    let captures=0;
+    ui.w.HTMLCanvasElement.prototype.toDataURL=()=>{captures++;return 'data:image/jpeg;base64,bmV3';};
+    ui.$('#noteText').value='Commentaire corrigé';
+    await ui.evaluate('saveNote()');
+    assert.deepEqual(clone(store.notes),[{...original,note_text:'Commentaire corrigé'}]);
+    assert.equal(captures,0);
+  }
+});
+
+test('effacer un dessin V2 attend une nouvelle image et protège le repère stocké',async t=>{
+  const original={
+    id:'v2',note_time_ms:500,note_text:'Initial',drawing_data:{version:2,shapes:[{tool:'line',x1:.25,y1:.25,x2:.75,y2:.75}]},
+    snapshot_data_url:'data:image/jpeg;base64,ZXhpc3Rpbmc=',author_user_id:'coach-1'
+  };
+  const store=makeStore({status:'reviewed',notes:[original]});
+  const ui=await setupCoach(t,store);
+  const video=ui.$('#video');
+  let readyState=1;
+  Object.defineProperties(video,{videoWidth:{value:180},videoHeight:{value:320},readyState:{get:()=>readyState}});
+  ui.$('[data-edit-note="v2"]').click();
+  ui.$('#clearDrawing').click();
+  ui.$('#noteText').value='Dessin retiré';
+  await ui.evaluate('saveNote()');
+  assert.match(ui.$('#noteStatus').textContent,/image vidéo soit prête/);
+  assert.equal(ui.client.calls.some(call=>call.name==='update_player_video_note'),false);
+  assert.deepEqual(clone(store.notes),[original]);
+  assert.equal(ui.$('#noteText').value,'Dessin retiré');
+  assert.equal(ui.evaluate('state.shapes.length'),0);
+  readyState=2;
+  await ui.evaluate('saveNote()');
+  assert.equal(store.notes[0].note_text,'Dessin retiré');
+  assert.equal(store.notes[0].snapshot_data_url,'data:image/jpeg;base64,test');
+  assert.deepEqual(clone(store.notes[0].drawing_data),{version:2,shapes:[]});
 });

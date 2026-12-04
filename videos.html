@@ -843,26 +843,29 @@ async function deleteNote(id){if(!confirm('Supprimer ce repère ?'))return;const
 async function saveNote(){
   if(!state.isCoach||!state.currentVideoId||legacyOverlay)return;
   const text=$('#noteText').value.trim(),st=$('#noteStatus'),v=$('#video');
-  const original=legacyNote&&!redrawingLegacy?legacyNote:null;
+  const editingId=state.editingNoteId,videoId=state.currentVideoId;
+  const editedNote=state.notes.find(note=>note.id===editingId);
+  const sameDrawing=annotation.isImageDrawing(editedNote?.drawing_data)
+    &&JSON.stringify(state.shapes)===JSON.stringify(editedNote.drawing_data.shapes);
+  const original=legacyNote&&!redrawingLegacy?legacyNote:sameDrawing?editedNote:null;
   if(!text&&!state.shapes.length&&!original?.snapshot_data_url&&!original?.drawing_data?.length){
     st.textContent='Ajoute un commentaire ou un dessin.';return;
   }
   if(redrawingLegacy&&!state.shapes.length){
     st.textContent='Dessine le nouveau repère avant de remplacer l’original.';return;
   }
-  const editingId=state.editingNoteId,videoId=state.currentVideoId;
   st.textContent=editingId?'Enregistrement des modifications…':'Enregistrement…';
   v.pause();
   try{
     const snapshot=original?original.snapshot_data_url:captureComposite(state.shapes);
-    if(!original&&state.shapes.length&&!snapshot){
+    if(!original&&!snapshot&&(editingId||state.shapes.length)){
       st.textContent='Attends que l’image vidéo soit prête avant d’enregistrer le repère.';return;
     }
     const payload={
       p_group_id:state.groupId,
       p_note_time_ms:original?original.note_time_ms:Math.round((v.currentTime||0)*1000),
       p_note_text:text||null,
-      p_snapshot_data_url:snapshot||null,
+      p_snapshot_data_url:snapshot,
       p_drawing_data:original?original.drawing_data:annotation.encode(state.shapes)
     };
     const {error}=editingId
