@@ -1,12 +1,18 @@
 # Références vidéo techniques
 
-La bibliothèque est distincte des vidéos personnelles. Elle ne crée ni joueur, ni statistique, ni notification, ni repère d'analyse. Les pages `coach-videos.html` et `videos.html` chargent les liens du groupe en arrière-plan. La prévisualisation Google Drive n'est initialisée qu'à la demande ; le lien externe demeure disponible si la prévisualisation nécessite une connexion Google ou échoue. La lecture et les annotations de la vidéo personnelle restent indépendantes.
+Les références sont distinctes des vidéos personnelles : elles ne créent ni joueur, ni statistique, ni notification. Les pages `coach-videos.html` et `videos.html` chargent les liens du groupe en arrière-plan. Les références vidéo ouvrent le lecteur natif à l'adresse `videos.html?group=…&reference=…` ; le lien externe Drive reste disponible en dépannage.
+
+## Lecture et annotations
+
+La fonction Edge `reference-video-stream` vérifie la session et la visibilité de la référence vidéo sous RLS avant de signer un lien temporaire pour le Worker Cloudflare existant (même format HMAC que `player-drive`). Aucun octet vidéo ne transite par Supabase. Aucun changement de Worker ni de la fonction `player-drive` n'est nécessaire.
+
+Les contrôles natifs (ralenti, pas image par image, dessin, capture et commentaire) sont réutilisés. Les repères sont stockés séparément dans `coaching_group_video_reference_notes`. Un entraîneur du groupe peut créer et supprimer des repères, et modifier ses propres repères. Les joueurs actifs du groupe y ont accès en lecture dès l'enregistrement ; aucun envoi de retour personnel ni état de lecture joueur n'est déclenché. Le lecteur d'une vidéo personnelle et son processus de partage restent inchangés.
 
 ## Déploiement
 
-1. Valider la migration `20261205101645_group_video_references.sql` en environnement isolé : vérifier les droits d'un entraîneur, d'un joueur actif, d'un joueur inactif, d'un utilisateur d'un autre groupe et d'un utilisateur anonyme ; aucun client authentifié ne doit pouvoir écrire dans la table.
-2. Après validation explicite, appliquer la migration en production puis renseigner les liens dans `coaching_group_video_references` côté administration, uniquement pour les groupes autorisés. Ne placer aucun identifiant de dossier ou fichier réel dans le dépôt public. Les champs `kind` (`folder` ou `video`), `title`, `drive_id`, `sort_order` déterminent l'affichage.
-3. Vérifier les droits Google Drive des destinataires avant de partager la bibliothèque. Supabase contrôle la visibilité des liens dans l'application, Google Drive contrôle l'accès aux fichiers. Ne pas activer un partage public pour contourner les permissions.
-4. Vérifier les deux vues vidéo sur mobile et desktop, ainsi que la lecture d'une vidéo de référence avec un compte autorisé. Les groupes sans référence n'affichent pas la rubrique.
+1. La migration `20261205101645_group_video_references.sql` crée le catalogue en lecture seule. Les identifiants Drive réels sont configurés en privé, jamais dans le dépôt public.
+2. Appliquer la migration `20261205102737_reference_video_annotations.sql` après validation isolée des droits (entraîneur, joueur actif, inactif, compte extérieur, anonyme ; contrôle des fichiers de type dossier et des champs immuables). Déployer `reference-video-stream` avec vérification JWT activée et le secret Worker existant.
+3. Tester l'ouverture d'une vidéo avec un vrai compte autorisé, l'image par image, la capture annotée, le retour à la liste et la visibilité du repère avec un compte joueur. Vérifier qu'un compte extérieur ne peut ni obtenir de lien signé ni lire les repères.
+4. Ne pas rendre le dossier Drive public pour contourner les droits d'accès. Le lien externe conserve les droits Drive existants.
 
-La V1 ne propose pas encore de ralentissement synchronisé ou d'annotations sur les références elles-mêmes ; ces travaux nécessiteraient une évolution du pipeline de streaming et des droits d'accès aux notes.
+La comparaison côte à côte synchronisée reste hors périmètre.

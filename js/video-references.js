@@ -5,36 +5,8 @@
   function create(container, db) {
     const list = container.querySelector('[data-reference-list]');
     const summary = container.querySelector('summary');
-    const preview = container.querySelector('[data-reference-preview]');
-    const close = container.querySelector('[data-reference-close]');
     let request = 0;
-    let selectedButton = null;
-
-    function closePreview(returnFocus = false) {
-      preview.querySelector('iframe')?.remove();
-      preview.hidden = true;
-      if (selectedButton) {
-        selectedButton.setAttribute('aria-expanded', 'false');
-        if (returnFocus) selectedButton.focus();
-      }
-      selectedButton = null;
-    }
-
-    function showPreview(row, button) {
-      closePreview();
-      const frame = document.createElement('iframe');
-      frame.title = `Vidéo de référence : ${row.title}`;
-      frame.src = `https://drive.google.com/file/d/${encodeURIComponent(row.drive_id)}/preview`;
-      frame.allowFullscreen = true;
-      frame.referrerPolicy = 'no-referrer';
-      preview.append(frame);
-      preview.hidden = false;
-      selectedButton = button;
-      button.setAttribute('aria-expanded', 'true');
-    }
-
-    close.addEventListener('click', () => closePreview(true));
-    container.addEventListener('toggle', () => { if (!container.open) closePreview(); });
+    let currentGroup = '';
 
     function render(rows) {
       const valid = rows.filter(row => typeof row.title === 'string' && row.title.trim() &&
@@ -50,16 +22,11 @@
         const actions = document.createElement('div');
         actions.className = 'technicalReferenceActions';
         if (row.kind === 'video') {
-          const button = document.createElement('button');
-          button.type = 'button';
-          button.className = 'ghost';
-          button.textContent = 'Voir ici';
-          button.setAttribute('aria-expanded', 'false');
-          button.setAttribute('aria-label', `Voir ici : ${row.title}`);
-          button.addEventListener('click', () => {
-            if (selectedButton === button) closePreview();
-            else showPreview(row, button);
-          });
+          const button = document.createElement('a');
+          button.className = 'button ghost';
+          button.textContent = 'Lire / analyser';
+          button.href = 'videos.html?' + new URLSearchParams({group:currentGroup,reference:row.drive_id});
+          button.setAttribute('aria-label', `Lire / analyser : ${row.title}`);
           actions.append(button);
         }
         const link = document.createElement('a');
@@ -80,7 +47,7 @@
 
     async function load(groupId) {
       const token = ++request;
-      closePreview();
+      currentGroup = groupId;
       container.hidden = true;
       container.open = false;
       list.replaceChildren();

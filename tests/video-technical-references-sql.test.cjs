@@ -22,8 +22,9 @@ before(async()=>{
     insert into public.coaching_group_players values ('${g1}','${p1}',true),('${g1}','${p2}',false),('${g2}','${p3}',true);
     insert into public.coaching_player_accounts values ('${g1}','${p1}','${player}'),('${g1}','${p2}','${inactive}'),('${g2}','${p3}','${outsider}');`);
   await db.exec(migration);
+  await db.exec(fs.readFileSync(path.join(__dirname,"../supabase/migrations/20261205102737_reference_video_annotations.sql"),"utf8"));
   await db.exec(`insert into public.coaching_group_video_references(group_id,drive_id,kind,title) values
-    ('${g1}','fake-video','video','Exemple'),('${g2}','fake-folder','folder','Autre groupe');`);
+    ('${g1}','fake-video','video','Exemple'),('${g1}','folder-one','folder','Dossier'),('${g2}','fake-folder','folder','Autre groupe');`);
 });
 after(async()=>db.close());
 async function asUser(user,fn,role='authenticated'){
@@ -33,8 +34,8 @@ async function asUser(user,fn,role='authenticated'){
 }
 async function visible(user){return asUser(user,async()=> (await db.query('select drive_id from public.coaching_group_video_references order by drive_id')).rows.map(r=>r.drive_id))}
 test('RLS : seuls les coachs et joueurs actifs du groupe peuvent lire les références',async()=>{
-  assert.deepEqual(await visible(coach),['fake-video']);
-  assert.deepEqual(await visible(player),['fake-video']);
+  assert.deepEqual(await visible(coach),['fake-video','folder-one']);
+  assert.deepEqual(await visible(player),['fake-video','folder-one']);
   assert.deepEqual(await visible(inactive),[]);
   assert.deepEqual(await visible(outsider),['fake-folder']);
   assert.deepEqual(await visible(uuid(99)),[]);
@@ -47,5 +48,30 @@ test('aucun utilisateur authentifié ne peut modifier la bibliothèque, même un
     `update public.coaching_group_video_references set title='Nouveau'`,
     'delete from public.coaching_group_video_references'
   ]) await assert.rejects(asUser(coach,()=>db.exec(query)),/permission denied/);
-  assert.deepEqual(await visible(coach),['fake-video']);
+  assert.deepEqual(await visible(coach),['fake-video','folder-one']);
+});
+
+
+test('repères : écriture réservée aux entraîneurs, lecture par les membres actifs, isolement groupe',async()=>{
+  const insert=(group,id,text)=>db.query(
+    'insert into public.coaching_group_video_reference_notes(group_id,drive_id,note_time_ms,note_text) values ($1,$2,1000,$3) returning id,author_user_id',
+    [group,id,text]);
+  const created=await asUser(coach,()=>insert(g1,'fake-video','Appuis'));
+  const note=created.rows[0];
+  assert.equal(note.author_user_id,coach);
+  const read=user=>asUser(user,async()=>(await db.query('select note_text from public.coaching_group_video_reference_notes')).rows.map(r=>r.note_text));
+  assert.deepEqual(await read(player),['Appuis']);
+  assert.deepEqual(await read(inactive),[]);
+  assert.deepEqual(await read(outsider),[]);
+  await assert.rejects(asUser(player,()=>insert(g1,'fake-video','Interdit')),/row-level security/);
+  await assert.rejects(asUser(coach,()=>insert(g1,'folder-one','Interdit')),/row-level security/);
+  await assert.rejects(asUser(coach,()=>insert(g2,'fake-folder','Interdit')),/row-level security/);
+  await assert.rejects(asUser(coach,()=>db.query('update public.coaching_group_video_reference_notes set drive_id=$1',[ 'folder-one' ])),/permission denied/);
+  await assert.rejects(asUser(coach,()=>db.query("update public.coaching_group_video_reference_notes set snapshot_data_url='javascript:alert(1)'")),/check constraint/);
+  await asUser(coach,()=>db.query("update public.coaching_group_video_reference_notes set note_text='Appuis modifiés'"));
+  assert.deepEqual(await read(player),['Appuis modifiés']);
+  await asUser(player,()=>db.query('delete from public.coaching_group_video_reference_notes'));
+  assert.deepEqual(await read(player),['Appuis modifiés']);
+  await asUser(coach,()=>db.query('delete from public.coaching_group_video_reference_notes'));
+  assert.deepEqual(await read(player),[]);
 });
