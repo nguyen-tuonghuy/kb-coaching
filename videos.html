@@ -62,6 +62,15 @@
       <div class="progress hidden" id="uploadProgress"><div></div></div>
     </section>
 
+    <details class="technicalReferences" id="technicalReferences" hidden>
+      <summary>Références techniques</summary>
+      <p class="small">Des exemples de gestes à observer et comparer avec tes vidéos. Ces références sont distinctes des analyses personnelles. L’accès aux fichiers dépend de tes droits Google Drive.</p>
+      <ul data-reference-list></ul>
+      <div class="technicalReferencePreview" data-reference-preview hidden>
+        <button class="ghost" type="button" data-reference-close>Fermer la référence</button>
+      </div>
+    </details>
+
     <section class="player hidden" id="playerBox">
       <div class="playerHeader">
         <div><strong id="playerTitle">Lecture vidéo</strong><div class="time" id="timeDisplay">00:00.000 / 00:00.000</div></div>
@@ -174,6 +183,7 @@
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="js/video-references.js"></script>
 <script src="js/video-annotations.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
@@ -285,6 +295,7 @@ async function init(){
   }
 
   configureUI();
+  void window.KinballVideoReferences?.create($('#technicalReferences'),db).load(state.groupId);
   await loadVideos();
 }
 
@@ -958,7 +969,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&!$('#notePopupBackdrop').classList.contains('hidden')){e.preventDefault();closeNotePopup();return}
   if($('#playerBox').classList.contains('hidden'))return;
   const tag=(document.activeElement?.tagName||'').toLowerCase();
-  if(['input','textarea','select'].includes(tag))return;
+  if(['input','textarea','select'].includes(tag)||document.activeElement?.closest('#technicalReferences'))return;
   if(e.key==='ArrowLeft'){e.preventDefault();step(-1)}
   else if(e.key==='ArrowRight'){e.preventDefault();step(1)}
   else if(e.key===' '){e.preventDefault();togglePlay()}

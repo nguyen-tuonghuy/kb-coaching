@@ -44,12 +44,22 @@
       <button id="refreshBtn">↻ Actualiser</button>
     </div>
 
+    <details class="technicalReferences" id="technicalReferences" hidden>
+      <summary>Références techniques</summary>
+      <p class="small">Des exemples de gestes à observer et comparer avec tes vidéos. Ces références sont distinctes des analyses personnelles. L’accès aux fichiers dépend de tes droits Google Drive.</p>
+      <ul data-reference-list></ul>
+      <div class="technicalReferencePreview" data-reference-preview hidden>
+        <button class="ghost" type="button" data-reference-close>Fermer la référence</button>
+      </div>
+    </details>
+
     <div id="summary" class="summary"></div>
     <div id="status" class="small"></div>
     <section id="playerGrid" class="grid"><div class="empty">Chargement…</div></section>
   </main>
 </div>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="js/video-references.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
 const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
@@ -58,6 +68,7 @@ const $=s=>document.querySelector(s);
 const esc=v=>String(v??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
 const params=new URLSearchParams(location.search);
 let groups=[],currentGroup='',rows=[],signedInOwner;
+const references=window.KinballVideoReferences?.create($('#technicalReferences'),db);
 
 function fmtDate(v){
   if(!v)return'';
@@ -91,6 +102,7 @@ function render(){
   }).join('');
 }
 async function loadDashboard(){
+  void references?.load(currentGroup);
   if(!currentGroup){rows=[];render();return}
   setStatus('Chargement…');
   const {data,error}=await db.rpc('get_coach_video_dashboard',{p_group_id:currentGroup});
