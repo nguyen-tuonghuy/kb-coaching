@@ -359,15 +359,33 @@ Avant livraison :
 
 Le bilan final reste court : **changements effectués, vérifications réellement réalisées, limites ou blocages restants**, et état commit/push si pertinent. Ne pas annoncer une validation visuelle, mobile, Supabase ou de non-régression qui n'a pas été effectuée. Si un contrôle manque, le travail est partiel sur ce point : le dire clairement.
 
-## 12. Collaboration ChatGPT / Codex via GitHub
+## 12. Collaboration multi-agents et coordination via GitHub
 
-GitHub est la source de vérité commune. Les issues portent les besoins, critères d'acceptation et arbitrages ; les PR portent les modifications, revues et résultats de validation ; `docs/` conserve les décisions durables et procédures. Ne pas dupliquer inutilement ces informations.
+Par défaut, l'utilisateur exprime son besoin dans le projet ChatGPT Kinball Coach. L'agent coordinateur organise la conception, l'implémentation, les revues et leurs itérations dans la même conversation, sans demander de copier-coller entre ChatGPT et Codex Cloud.
 
-- Avant chaque reprise, lire AGENTS.md, l'issue liée, la PR et ses commentaires récents ; vérifier la branche et les derniers commits. Préserver les modifications locales et distantes.
-- ChatGPT assure principalement la conception, la spécification et la revue indépendante ; Codex assure principalement l'implémentation et les tests. L'utilisateur arbitre et valide. Ne pas modifier simultanément la même branche ; transmettre explicitement la main.
-- Développer sur une branche dédiée et ouvrir une PR brouillon. Respecter les autorisations de commit et de push de la section 10 : une demande explicite de mise à jour du dépôt sur une branche de travail autorise les commits et push nécessaires à cette demande, pas la fusion.
-- Traiter les demandes de revue dans la PR et répondre point par point avec les commits, tests réellement exécutés, résultats, écarts et limitations. Ne pas déclarer une demande résolue sans preuve pertinente.
-- La revue indépendante examine le diff et les tests, distingue les anomalies bloquantes des améliorations facultatives et documente les décisions dans la PR.
-- Toute fusion dans main, publication ou modification de la production Supabase nécessite une validation explicite de l'utilisateur. Un test simulé ne remplace pas une validation réelle sur un environnement isolé.
-- Ne jamais publier de secrets, données personnelles de joueurs ou données de production dans les issues, PR, logs ou documentation. Le dépôt peut être public.
-- Pour une évolution durable, actualiser la documentation pertinente ; éviter de créer un second backlog parallèle aux issues.
+GitHub reste la source de vérité commune. Les issues portent les besoins, critères d'acceptation et arbitrages ; les PR portent les modifications, revues et résultats de validation ; `docs/` conserve les décisions durables et procédures. Ne pas dupliquer inutilement ces informations.
+
+### Rôles et indépendance
+
+- **Utilisateur (product owner)** : exprime le besoin, tranche les ambiguïtés fonctionnelles importantes et valide la publication.
+- **Coordinateur** : reformule le besoin, inspecte le dépôt, établit le périmètre et les critères d'acceptation, délègue, suit les corrections et restitue le résultat. Résoudre directement les choix techniques courants et réversibles ; ne solliciter l'utilisateur que pour un arbitrage nécessaire ou une autorisation manquante.
+- **Agent codeur distinct** : implémente sur une branche dédiée, respecte AGENTS.md, exécute les tests pertinents et fournit le diff et les preuves de validation. Il n'est pas le reviewer de son propre changement.
+- **Agent reviewer distinct** : intervient en lecture seule dans un contexte indépendant, sans hériter du raisonnement du codeur. Il reçoit les spécifications, critères d'acceptation, instructions du dépôt et référence exacte à vérifier (base et commit/diff), inspecte lui-même les sources et les tests, recherche les régressions et problèmes de sécurité, et rapporte ses constats avec gravité, fichier/lignes et preuve. Il ne modifie pas le code.
+- Déléguer l'implémentation et la revue à deux agents distincts pour chaque correction ou évolution du code. Adapter la profondeur des tests et de la revue au risque. Une simple discussion, investigation en lecture seule ou modification documentaire mineure ne nécessite pas obligatoirement un codeur distinct.
+- Si les agents distincts ou les vérifications nécessaires ne sont pas disponibles, l'annoncer clairement ; ne jamais présenter une auto-revue comme indépendante. Codex Cloud reste une option de repli, avec transmission via GitHub plutôt que copier-coller, quand l'accès le permet.
+
+### Déroulement
+
+1. Avant chaque reprise, lire AGENTS.md, l'issue liée, la PR et ses commentaires récents ; vérifier la branche, les derniers commits et les modifications locales/distantes.
+2. Le coordinateur fixe les critères d'acceptation et confie l'implémentation au codeur. Créer une branche de travail dédiée ; ouvrir une PR brouillon lorsque le push est autorisé. Ne pas modifier simultanément les mêmes fichiers ou la même branche.
+3. Le codeur restitue les fichiers modifiés, le diff ou commit exact, les tests réellement exécutés et les limites ; ne jamais annoncer un contrôle non réalisé.
+4. Le reviewer vérifie le changement sur cette version exacte : conformité au besoin, sécurité (notamment RLS, RPC, droits des groupes et exposition de données), compatibilité historique, régressions, performances, UI responsive et couverture de tests selon le risque. Distinguer anomalies bloquantes, non bloquantes et suggestions facultatives.
+5. Le coordinateur renvoie les constats au codeur, qui corrige. Soumettre à nouveau la version corrigée au reviewer et itérer jusqu'à résolution des constats bloquants. Toute modification significative post-revue doit être revue avant livraison.
+6. Le coordinateur présente une synthèse unique à l'utilisateur : changement fonctionnel, référence de la PR/du commit, tests et résultats réels, conclusions de revue, risques ou contrôles restants. Aucune action manuelle de transmission entre agents ne doit être nécessaire.
+7. Après validation explicite de l'utilisateur, procéder à la fusion/publication et aux éventuelles migrations ou fonctions Supabase nécessaires, puis vérifier l'état publié. Un test simulé ne remplace pas une validation réelle sur un environnement isolé.
+
+Respecter les autorisations de commit et de push de la section 10 : une demande explicite de mise à jour du dépôt sur une branche de travail autorise les commits et push nécessaires à cette demande, pas la fusion. Toute fusion dans main, publication ou modification de la production Supabase nécessite une validation explicite de l'utilisateur. Si celle-ci est déjà donnée pour le périmètre concerné, ne pas la redemander. L'accès à la production ne constitue pas une autorisation de modification.
+
+Traiter les demandes de revue dans la PR et répondre point par point avec les commits, tests réellement exécutés, résultats, écarts et limitations. Ne pas déclarer une demande résolue sans preuve pertinente.
+
+Ne jamais publier de secrets, données personnelles de joueurs ou données de production dans les issues, PR, logs ou documentation. Le dépôt peut être public. Pour une évolution durable, actualiser la documentation pertinente ; éviter de créer un second backlog parallèle aux issues.
