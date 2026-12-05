@@ -64,11 +64,8 @@
 
     <details class="technicalReferences" id="technicalReferences" hidden>
       <summary>Références techniques</summary>
-      <p class="small">Des exemples de gestes à observer et comparer avec tes vidéos. Ces références sont distinctes des analyses personnelles. L’accès aux fichiers dépend de tes droits Google Drive.</p>
+      <p class="small">Des exemples de gestes à observer et comparer avec tes vidéos. Ces références sont distinctes des analyses personnelles. Les références utilisent le lecteur d’analyse Kinball Coach.</p>
       <ul data-reference-list></ul>
-      <div class="technicalReferencePreview" data-reference-preview hidden>
-        <button class="ghost" type="button" data-reference-close>Fermer la référence</button>
-      </div>
     </details>
 
     <section class="player hidden" id="playerBox">
@@ -100,7 +97,7 @@
 
       <div class="annotationPanel">
         <div class="annotationHeader">
-          <div><strong>Repères d’analyse</strong><div class="small">Commentaires horodatés avec capture d’image et dessin. La lecture normale passe directement par Google Drive ; le relais Supabase n’est utilisé que pendant l’annotation.</div></div>
+          <div><strong>Repères d’analyse</strong><div class="small">Commentaires horodatés avec capture d’image et dessin. La lecture utilise le relais vidéo sécurisé Kinball Coach.</div></div>
           <div class="small">Le repère utilise le timestamp courant.</div>
         </div>
 
@@ -231,7 +228,7 @@ function returnFromVideoToDashboard(){
 
 const state={
   user:null,session:null,groupId:null,playerId:null,playerName:'',groupName:'',
-  isCoach:false,config:null,videos:[],currentVideoId:null,notes:[],
+  isCoach:false,reference:null,config:null,videos:[],currentVideoId:null,notes:[],
   shapes:[],activeShape:null,annotationMode:false,editingNoteId:null,
   streamMode:'',proxyStreamUrl:'',from:'',source:'index',reviewDrafts:{},
   analysisActionPromise:null,dialogResolve:null,dialogLastFocus:null,videoLoadToken:0
@@ -249,10 +246,10 @@ function formatDate(v){try{return new Date(v).toLocaleDateString('fr-FR',{day:'2
 function statusLabel(v){return v.status==='reviewed'?'Analyse partagée':v.status==='seen'?'Consultée par le staff':'Nouvelle'}
 function formatTime(s){const n=Number(s);if(!Number.isFinite(n)||n<0)return'00:00.000';const m=Math.floor(n/60),sec=n-m*60;return`${String(m).padStart(2,'0')}:${sec.toFixed(3).padStart(6,'0')}`}
 function driveUrl(id){return`https://drive.google.com/file/d/${encodeURIComponent(id)}/view`}
-function currentVideo(){return state.videos.find(v=>v.id===state.currentVideoId)||null}
+function currentVideo(){return state.reference?.id===state.currentVideoId?state.reference:state.videos.find(v=>v.id===state.currentVideoId)||null}
 function playerFirstName(){return (state.playerName||'le joueur').trim().split(/\s+/)[0]||'le joueur'}
 function savedNoteCount(){return state.notes.length}
-function hasUnsharedSavedAnalysis(){return !!(state.isCoach&&currentVideo()?.status!=='reviewed'&&savedNoteCount())}
+function hasUnsharedSavedAnalysis(){return !!(!state.reference&&state.isCoach&&currentVideo()?.status!=='reviewed'&&savedNoteCount())}
 
 async function init(){
   if(!window.supabase)throw new Error('Supabase indisponible.');
@@ -266,8 +263,26 @@ async function init(){
 
   const requestedGroup=params.get('group');
   const requestedPlayer=params.get('player');
+  const requestedReference=params.get('reference');
   state.from=params.get('from')||'';
   state.source=params.get('source')==='training'?'training':'index';
+
+  if(requestedReference){
+    if(!requestedGroup)throw new Error('Groupe de référence manquant.');
+    const [result,coach]=await Promise.all([
+      db.from('coaching_group_video_references').select('title,drive_id').eq('group_id',requestedGroup).eq('drive_id',requestedReference).eq('kind','video').maybeSingle(),
+      db.from('coaching_group_coaches').select('group_id').eq('group_id',requestedGroup).eq('user_id',state.user.id).maybeSingle()
+    ]);
+    if(result.error||!result.data)throw new Error('Vidéo de référence introuvable ou accès refusé.');
+    state.groupId=requestedGroup;
+    state.reference={id:result.data.drive_id,title:result.data.title};
+    if(coach.error)throw new Error('Impossible de vérifier les droits d’analyse.');
+    state.isCoach=!!coach.data;
+    configureReferenceUI();
+    void window.KinballVideoReferences?.create($('#technicalReferences'),db).load(state.groupId);
+    await openVideo(state.reference.id);
+    return;
+  }
 
   if(requestedGroup && requestedPlayer){
     const {data,error}=await db.rpc('get_player_video_config',{p_group_id:requestedGroup,p_player_id:requestedPlayer});
@@ -297,6 +312,27 @@ async function init(){
   configureUI();
   void window.KinballVideoReferences?.create($('#technicalReferences'),db).load(state.groupId);
   await loadVideos();
+}
+
+function configureReferenceUI(){
+  const back=state.isCoach?'coach-videos.html':'videos.html';
+  const href=back+'?'+new URLSearchParams({group:state.groupId});
+  $('#title').textContent='Référence technique';
+  $('#modeLabel').textContent=state.isCoach?'Analyse entraîneur':'Espace joueur';
+  $('#subtitle').textContent=state.reference.title;
+  $('#videosBackLink').href=href;
+  $('#videosBackLink').textContent='← Vidéos';
+  $('#syncBtn').classList.add('hidden');
+  $('#uploadCard').classList.add('hidden');
+  $('#videoList').classList.add('hidden');
+  $('#staffNotice').classList.remove('hidden');
+  $('#staffNotice').textContent=state.isCoach
+    ?'Les repères enregistrés sur cette référence sont visibles par les joueurs du groupe.'
+    :'Consulte les repères techniques enregistrés par les entraîneurs.';
+  $('#driveLink').href=driveUrl(state.reference.id);
+  $('#driveLink').textContent='Ouvrir dans Drive';
+  $('#driveLink').classList.remove('hidden');
+  $('#nav').innerHTML=`<a href="./">Accueil</a><a href="${escapeHtml(href)}">Vidéos</a><a href="#" class="active" onclick="return false">Référence technique</a>`;
 }
 
 function configureUI(){
@@ -418,8 +454,8 @@ function setAnalysisMessage(text,kind=''){
 }
 function renderAnalysisSharing(message=null,kind=''){
   const panel=$('#analysisSharing'),video=currentVideo();
-  panel.classList.toggle('hidden',!state.isCoach||!video);
-  if(!state.isCoach||!video)return;
+  panel.classList.toggle('hidden',!!state.reference||!state.isCoach||!video);
+  if(state.reference||!state.isCoach||!video)return;
   const shared=video.status==='reviewed',count=savedNoteCount(),firstName=playerFirstName();
   $('#analysisSharingTitle').textContent=shared?'Analyse partagée':'Analyse non partagée';
   $('#analysisSharingDescription').textContent=shared
@@ -471,7 +507,7 @@ async function saveAnalysisReview(videoId,{publish=false,confirmPublish=true}={}
   if(state.analysisActionPromise)return state.analysisActionPromise;
   state.analysisActionPromise=(async()=>{
     const video=state.videos.find(item=>item.id===videoId);
-    if(!state.isCoach||!video)return false;
+    if(state.reference||!state.isCoach||!video)return false;
     const text=($('#analysisReviewText').value||'').trim();
     state.reviewDrafts[videoId]=text;
     if(publish&&!savedNoteCount()&&!text){
@@ -547,11 +583,9 @@ async function getWorkerStreamUrl(videoId=state.currentVideoId){
   if(videoId===state.currentVideoId&&state.proxyStreamUrl)return state.proxyStreamUrl;
   if(!videoId)throw new Error('Vidéo non sélectionnée.');
 
-  const {data,error}=await db.functions.invoke('player-drive',{body:{
-    action:'get_stream_url',
-    group_id:state.groupId,
-    video_id:videoId
-  }});
+  const {data,error}=state.reference
+    ?await db.functions.invoke('reference-video-stream',{body:{group_id:state.groupId,drive_id:videoId}})
+    :await db.functions.invoke('player-drive',{body:{action:'get_stream_url',group_id:state.groupId,video_id:videoId}});
   if(error)throw error;
   if(data?.error)throw new Error(data.error);
   if(!data?.stream_url)throw new Error('Lien vidéo sécurisé absent.');
@@ -561,14 +595,14 @@ async function getWorkerStreamUrl(videoId=state.currentVideoId){
 }
 
 async function openVideo(videoId){
-  const item=state.videos.find(v=>v.id===videoId);if(!item)return;
+  const item=state.reference?.id===videoId?state.reference:state.videos.find(v=>v.id===videoId);if(!item)return;
   const loadToken=++state.videoLoadToken;
 
   state.currentVideoId=videoId;
   resetDraft();
   state.proxyStreamUrl='';
   state.streamMode='worker';
-  reviewDraft(item);
+  if(!state.reference)reviewDraft(item);
   setAnnotationMode(false);
 
   $('#playerTitle').textContent=item.title||item.file_name||'Lecture vidéo';
@@ -587,7 +621,7 @@ async function openVideo(videoId){
     v.load();
     updateRate();
 
-    if(state.isCoach&&!item.seen_by_me){
+    if(!state.reference&&state.isCoach&&!item.seen_by_me){
       const {error}=await db.rpc('mark_player_video_seen',{p_group_id:state.groupId,p_video_id:videoId});
       if(error)console.warn('[video analysis] seen marker failed',error);
       else{
@@ -600,7 +634,7 @@ async function openVideo(videoId){
     if(loadToken!==state.videoLoadToken||state.currentVideoId!==videoId)return;
     await loadNotes(videoId,loadToken);
     if(loadToken!==state.videoLoadToken||state.currentVideoId!==videoId)return;
-    setStatus('');
+    if(!state.reference||!v.error)setStatus('');
   }catch(e){
     if(loadToken!==state.videoLoadToken||state.currentVideoId!==videoId)return;
     setStatus(errorText(e),'error');
@@ -773,15 +807,19 @@ async function loadNotes(videoId,loadToken=null){
   $('#annotationModeBtn').classList.toggle('hidden',!state.isCoach);
   setAnnotationMode(false);
   $('#playerAnnotationInfo').classList.toggle('hidden',state.isCoach);
-  $('#readonly').classList.toggle('hidden',state.isCoach||item?.status==='reviewed');
-  if(!state.isCoach&&item?.status!=='reviewed'){
+  if(state.reference)$('#playerAnnotationInfo').textContent='Les repères des entraîneurs sont visibles par le groupe.';
+  $('#readonly').classList.toggle('hidden',!!state.reference||state.isCoach||item?.status==='reviewed');
+  if(!state.reference&&!state.isCoach&&item?.status!=='reviewed'){
     $('#readonly').textContent="Les annotations seront accessibles lorsque l’entraîneur aura partagé son analyse.";
     list.innerHTML='<div class="small">Les annotations seront accessibles lorsque l’entraîneur aura partagé son analyse.</div>';
     return
   }
   $('#readonly').textContent="Les annotations seront accessibles lorsque l’entraîneur aura partagé son analyse.";
   list.innerHTML='<div class="small">Chargement des repères…</div>';
-  const {data,error}=await db.rpc('get_player_video_notes',{p_group_id:state.groupId,p_video_id:videoId});if(error)throw error;
+  const {data,error}=state.reference
+    ?await db.from('coaching_group_video_reference_notes').select('id,author_user_id,note_time_ms,note_text,snapshot_data_url,drawing_data,created_at').eq('group_id',state.groupId).eq('drive_id',videoId).order('note_time_ms').order('created_at')
+    :await db.rpc('get_player_video_notes',{p_group_id:state.groupId,p_video_id:videoId});
+  if(error)throw error;
   if(videoId!==state.currentVideoId||(loadToken!==null&&loadToken!==state.videoLoadToken))return;
   state.notes=data||[];renderNotes();renderAnalysisSharing()
 }
@@ -850,7 +888,15 @@ function editNote(id){
   setAnnotationMode(true);
   $('#composer').scrollIntoView({behavior:'smooth',block:'center'});
 }
-async function deleteNote(id){if(!confirm('Supprimer ce repère ?'))return;const {error}=await db.rpc('delete_player_video_note',{p_group_id:state.groupId,p_note_id:id});if(error){alert(errorText(error));return}await loadNotes(state.currentVideoId)}
+async function deleteNote(id){
+  if(!state.isCoach||!confirm('Supprimer ce repère ?'))return;
+  const videoId=state.currentVideoId;
+  const {error}=state.reference
+    ?await db.from('coaching_group_video_reference_notes').delete().eq('group_id',state.groupId).eq('drive_id',videoId).eq('id',id).select('id').single()
+    :await db.rpc('delete_player_video_note',{p_group_id:state.groupId,p_note_id:id});
+  if(error){alert(errorText(error));return}
+  if(videoId===state.currentVideoId)await loadNotes(videoId);
+}
 async function saveNote(){
   if(!state.isCoach||!state.currentVideoId||legacyOverlay)return;
   const text=$('#noteText').value.trim(),st=$('#noteStatus'),v=$('#video');
@@ -879,9 +925,20 @@ async function saveNote(){
       p_snapshot_data_url:snapshot,
       p_drawing_data:original?original.drawing_data:annotation.encode(state.shapes)
     };
-    const {error}=editingId
-      ? await db.rpc('update_player_video_note',{...payload,p_note_id:editingId})
-      : await db.rpc('add_player_video_note',{...payload,p_video_id:videoId});
+    let result;
+    if(state.reference){
+      const values={note_time_ms:payload.p_note_time_ms,note_text:payload.p_note_text,
+        snapshot_data_url:payload.p_snapshot_data_url,drawing_data:payload.p_drawing_data};
+      const table=db.from('coaching_group_video_reference_notes');
+      result=editingId
+        ?await table.update(values).eq('group_id',state.groupId).eq('drive_id',videoId).eq('id',editingId).select('id').single()
+        :await table.insert({group_id:state.groupId,drive_id:videoId,...values}).select('id').single();
+    }else{
+      result=editingId
+        ?await db.rpc('update_player_video_note',{...payload,p_note_id:editingId})
+        :await db.rpc('add_player_video_note',{...payload,p_video_id:videoId});
+    }
+    const {error}=result;
     if(error)throw error;
     if(videoId!==state.currentVideoId)return;
     resetDraft();
@@ -904,6 +961,7 @@ document.addEventListener('click',e=>{
 $('#globalHomeLink').onclick=e=>{if(e.defaultPrevented)return;e.preventDefault();guardAnalysisExit(returnFromVideoToHome)};
 $('#videosBackLink').onclick=e=>{
   if(e.defaultPrevented)return;
+  if(state.reference)return;
   if(state.isCoach){
     try{
       const ref=document.referrer?new URL(document.referrer):null;
@@ -926,10 +984,11 @@ $('#logout').onclick=()=>{
 };
 $('#syncBtn').onclick=()=>syncDrive().catch(e=>setStatus(errorText(e),'error'));
 $('#uploadBtn').onclick=uploadVideo;
-$('#closePlayer').onclick=()=>guardAnalysisExit(closeVideo);$('#prevFrame').onclick=()=>step(-1);$('#nextFrame').onclick=()=>step(1);$('#playPause').onclick=togglePlay;
+$('#closePlayer').onclick=()=>{if(state.reference){location.href=$('#videosBackLink').href;return}guardAnalysisExit(closeVideo)};$('#prevFrame').onclick=()=>step(-1);$('#nextFrame').onclick=()=>step(1);$('#playPause').onclick=togglePlay;
 $$('[data-rate]').forEach(b=>b.onclick=()=>setRate(Number(b.dataset.rate)));
 $('#video').addEventListener('timeupdate',updateTime);
 $('#video').addEventListener('loadedmetadata',()=>{updateTime();syncCanvas()});
+$('#video').addEventListener('error',()=>{if(state.reference&&state.currentVideoId)setStatus('Lecture impossible : vérifie le fichier ou utilise le lien Ouvrir dans Drive.','error')});
 $('#video').addEventListener('resize',syncCanvas);
 $('#video').addEventListener('emptied',syncCanvas);
 $('#video').addEventListener('ratechange',updateRate);
