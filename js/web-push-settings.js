@@ -55,18 +55,53 @@ function recoveryText(counts) {
   return items.length ? 'Pendant l’interruption des notifications, tu as reçu ' + items.join(', ') + '.' : '';
 }
 
+// Browser providers can rotate the encryption keys without changing the URL.
+// Keep only a digest of keys confirmed by register_web_push.
+async function fingerprint(subscription) {
+  if (!subscription) return null;
+  const {p256dh,auth} = subscription.toJSON().keys;
+  const bytes = new TextEncoder().encode(JSON.stringify([p256dh,auth]));
+  const digest = await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2,'0')).join('');
+}
+
+async function matchesBrowser(registration, device) {
+  const live = await registration.pushManager.getSubscription();
+  return live && live.endpoint === device.endpoint && (!live.expirationTime || live.expirationTime > Date.now()) &&
+    await fingerprint(live) === device.keyDigest;
+}
+
+let recoveryTimer;
+const recoveryDelays = [75000,240000];
+
 // Claim only from a visible, authenticated screen able to present the summary.
 // Failures leave the repaired subscription intact and the next check retryable.
-async function recover(db, owner, lifecycle, guard, device) {
+async function recover(db, owner, lifecycle, guard, device, registration, attempt = 0) {
   const visible = () => document.visibilityState === 'visible' && document.querySelector('.app > .top')
     && window.KinballCoach?.app?.currentUser?.id === owner && Notification.permission === 'granted';
   if (!lifecycle.notice || !visible()) return;
+  const ready = async () => {
+    const saved = lifecycle.storedDevice();
+    if (!saved || saved.proof !== device.proof || saved.id !== device.id || saved.checkedAt !== 0 ||
+        !await matchesBrowser(registration,device) || await lifecycle.getBinding() !== device.id) return false;
+    await guard();
+    return visible();
+  };
   try {
-    await guard();
-    if (await lifecycle.getBinding() !== device.id || !visible()) return;
+    if (!await ready()) return;
+    clearTimeout(recoveryTimer);
     const counts = await rpc(db,'claim_web_push_recovery',{p_proof:device.proof});
-    await guard();
-    if (await lifecycle.getBinding() !== device.id || !visible()) return;
+    if (!await ready()) return;
+    if (counts?.deferred === true) {
+      // Another device is still delivering. Keep checkedAt at zero for foreground
+      // recovery, and never hold the device lock while waiting for the dispatcher.
+      if (attempt < recoveryDelays.length) {
+        recoveryTimer = setTimeout(() => lifecycle.deviceLock(() =>
+          recover(db,owner,lifecycle,guard,device,registration,attempt+1)
+        ).catch(() => {}), recoveryDelays[attempt]);
+      }
+      return;
+    }
     const text = recoveryText(counts);
     if (text) lifecycle.notice(owner,text,false);
     lifecycle.rememberDevice({...device,checkedAt:Date.now()});
@@ -110,9 +145,11 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     }
     if (device?.conflict && !explicit) return 'conflict';
     let subscription = await registration.pushManager.getSubscription();
+    let keyDigest = await fingerprint(subscription);
+    const keysConfirmed = keyDigest && device?.keyDigest === keyDigest;
     const bound = await getBinding();
     const freshCheck = device?.checkedAt > Date.now() - 45000;
-    if (!explicit && freshCheck && device.sessionMarker === marker(session) && device.id && bound === device.id && subscription?.endpoint === device.endpoint &&
+    if (!explicit && freshCheck && keysConfirmed && device.sessionMarker === marker(session) && device.id && bound === device.id && subscription?.endpoint === device.endpoint &&
         (!subscription.expirationTime || subscription.expirationTime > Date.now())) return 'active';
 
     const server = await rpc(db, 'web_push_device_state', {
@@ -148,22 +185,23 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
       (server.state === 'expired' && server.matches) || differentKey ||
       (subscription.expirationTime && subscription.expirationTime <= Date.now()));
     const finish = async id => {
+      if (!await matchesBrowser(registration,{endpoint:subscription.endpoint,keyDigest})) return 'unknown';
+      await guard();
       const pending = server.state === 'expired' || server.recovery_pending;
-      const saved = {...device,conflict:false,id,endpoint:subscription.endpoint,
+      const saved = {...device,conflict:false,id,endpoint:subscription.endpoint,keyDigest,
         checkedAt:pending ? 0 : Date.now(),sessionMarker:marker(session)};
       rememberDevice(saved);
       if (attempted) reportRepair(true);
       attempted = false;
-      if (pending) await recover(db,owner,lifecycle,guard,saved);
+      if (pending) await recover(db,owner,lifecycle,guard,saved,registration);
       return 'active';
     };
-    if (server.state === 'active' && server.matches && !replace && bound === server.id) {
-      await guard();
-      return await finish(server.id);
-    }
+    const registered = server.state === 'active' && server.matches && keysConfirmed && !replace;
+    if (registered && bound === server.id) return await finish(server.id);
     attempted = !explicit;
     await guard();
-    if (server.state === 'active' && server.matches && !replace) {
+    if (registered) {
+      if (!await matchesBrowser(registration,{endpoint:subscription.endpoint,keyDigest})) return 'unknown';
       await binding(server.id);
       try { await guard(); }
       catch (error) { await retireDisplay(registration); throw error; }
@@ -175,7 +213,8 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     if (replace || !subscription) await retireDisplay(registration);
     if (replace) {
       // The browser can rotate its subscription while Supabase is responding.
-      if ((await registration.pushManager.getSubscription())?.endpoint !== subscription.endpoint) return 'unknown';
+      const live = await registration.pushManager.getSubscription();
+      if (live?.endpoint !== subscription.endpoint || await fingerprint(live) !== keyDigest) return 'unknown';
       await guard();
       lifecycle.trace?.(owner, differentKey ? 'Changement de clé serveur' : 'Renouvellement de l’abonnement navigateur');
       if (await subscription.unsubscribe() !== true) return 'repair';
@@ -189,19 +228,22 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     if (!subscription) {
       try {
         subscription = await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+        keyDigest = await fingerprint(subscription);
       } catch (error) {
         if (error?.name === 'NotAllowedError' || error?.name === 'InvalidStateError') return 'repair';
         throw error;
       }
     }
     await guard();
+    if (!await matchesBrowser(registration,{endpoint:subscription.endpoint,keyDigest})) return 'unknown';
     // Persist the proof and endpoint before writing. A lost HTTP response can then be replayed.
-    rememberDevice({...device,endpoint:subscription.endpoint,checkedAt:0});
+    rememberDevice({...device,endpoint:subscription.endpoint,keyDigest:null,checkedAt:0});
     const {keys} = subscription.toJSON();
     const id = await rpc(db, 'register_web_push', {
       p_owner:owner,p_proof:device.proof,p_endpoint:subscription.endpoint,p_p256dh:keys.p256dh,p_auth:keys.auth,
     });
     await guard();
+    if (!await matchesBrowser(registration,{endpoint:subscription.endpoint,keyDigest})) return 'unknown';
     await binding(id);
     try { await guard(); }
     catch (error) { await retireDisplay(registration); throw error; }
@@ -231,6 +273,7 @@ export function openSettings(db, owner, lifecycle) {
   const dialog = document.querySelector('#webPushDialog');
   if (!owner || !dialog || dialog.open) return;
   const status = dialog.querySelector('[role=status]');
+  const epoch = lifecycle.generation();
   dialog.querySelector('details[data-push-log]')?.remove();
   const details = document.createElement('details');
   details.dataset.pushLog = '';
@@ -253,6 +296,7 @@ export function openSettings(db, owner, lifecycle) {
         entries.unshift({at:receipt.at,reason:'Dernier affichage accepté par le navigateur (lecture inconnue)'});
       }
     } catch { /* The local history is available offline. */ }
+    if (epoch !== lifecycle.generation() || !dialog.open || !details.isConnected) return;
     if (!entries.length) log.textContent = 'Aucun événement récent.';
     for (const {at,reason} of entries) {
       const item = document.createElement('li');

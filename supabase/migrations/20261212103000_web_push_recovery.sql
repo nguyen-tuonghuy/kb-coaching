@@ -137,18 +137,28 @@ begin
     return jsonb_build_object('videos',0,'annotations',0,'messages',0,'training',0);
   end if;
 
-  with checked as (
+  -- Use one snapshot for the barrier and all claims. A second repaired
+  -- device must not consume a partial summary while a sibling is waiting.
+  with unsettled as materialized (
+    select 1
+    from private.web_push_devices owner_device
+    join private.web_push_deliveries missed on missed.device_id=owner_device.id
+    join private.web_push_events e on e.id=missed.event_id
+    join private.web_push_deliveries pending on pending.event_id=e.id
+    join private.web_push_devices peer on peer.id=pending.device_id
+    where owner_device.user_id=uid and peer.user_id=uid
+      and (owner_device.disabled_at is null or owner_device.disabled_reason='provider_expired')
+      and missed.last_outcome in ('expired','missed') and missed.recovery_checked_at is null
+      and e.kind<>'test' and not pending.done
+      and (e.created_at>now()-interval '2 hours' or (pending.lease is not null and pending.next_at>now()))
+    limit 1
+  ), checked as (
     update private.web_push_deliveries q set recovery_checked_at=now()
     from private.web_push_events e
     where q.event_id=e.id and q.device_id=device
       and q.last_outcome in ('expired','missed') and q.recovery_checked_at is null
       and e.created_at>now()-interval '48 hours' and e.kind<>'test'
-      and not exists(
-        select 1 from private.web_push_deliveries other
-        join private.web_push_devices d on d.id=other.device_id
-        where other.event_id=q.event_id and d.user_id=uid and not other.done
-          and e.created_at>now()-interval '2 hours'
-      )
+      and not exists(select 1 from unsettled)
     returning q.event_id
   ), eligible as (
     select e.kind
@@ -178,12 +188,13 @@ begin
           ) else e.source_id end
       ))
   )
-  select jsonb_build_object(
+  select case when exists(select 1 from unsettled) then jsonb_build_object('deferred',true)
+  else jsonb_build_object(
     'videos',count(*) filter(where kind='video'),
     'annotations',count(*) filter(where kind in ('annotation','analysis')),
     'messages',count(*) filter(where kind='message'),
     'training',count(*) filter(where kind='collection')
-  ) into result from eligible;
+  ) end into result from eligible;
   return result;
 end $$;
 

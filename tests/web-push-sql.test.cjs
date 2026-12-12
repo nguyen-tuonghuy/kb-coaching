@@ -290,21 +290,27 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   await t.test('wait for outstanding jobs and avoid accepted or recovered events on another device', async () => {
     await as(coach);
     const alternate=(await register(coach,10)).rows[0].id;
-    await upload(110,111);
+    await upload(110,111,112);
     const batch=await claim();
-    assert.equal(batch.length,4);
+    assert.equal(batch.length,6);
     await finish(batch.filter(j=>j.device===coachDevice),'expired',404);
-    await as(coach);
-    await register(coach,5,endpoint(116));
-    assert.deepEqual(await summary(5),empty);
-    assert.equal((await status(uuid(35))).recovery_pending,true);
-    await as(null,'service_role');
     const others=batch.filter(j=>j.device===alternate);
     await finish([others[0]],'sent');
     await finish([others[1]],'expired',410);
     await as(coach);
+    await register(coach,5,endpoint(116));
+    assert.deepEqual(await summary(5),{deferred:true});
+    assert.equal((await status(uuid(35))).recovery_pending,true);
     await register(coach,10,endpoint(117));
-    assert.deepEqual(await summary(5),{...empty,videos:1});
+    assert.deepEqual(await summary(10),{deferred:true});
+    await as(null,'postgres');
+    assert.equal((await db.query('select count(*)::int as n from private.web_push_deliveries where event_id in ($1,$2,$3) and recovery_checked_at is not null',
+      others.map(j=>j.event))).rows[0].n,0);
+    await as(null,'service_role');
+    await finish([others[2]],'expired',410);
+    await as(coach);
+    assert.deepEqual(await summary(5),{...empty,videos:2});
+    assert.deepEqual(await summary(5),empty);
     assert.deepEqual(await summary(10),empty);
     await db.query('select public.disable_web_push($1)',[uuid(40)]);
   });

@@ -42,6 +42,12 @@
   let observedAccount, observation, checked = false, refreshQueued = false;
 
   const clearNotice = () => document.getElementById('webPushNotice')?.remove();
+  function clearAccountUI() {
+    clearNotice();
+    const dialog = document.querySelector('#webPushDialog');
+    dialog?.querySelector('[data-push-log]')?.remove();
+    if (dialog?.open) dialog.close();
+  }
   function notice(owner, text, warning) {
     const header = document.querySelector('.app > .top');
     if (!header || window.KinballCoach?.app?.currentUser?.id !== owner) return;
@@ -169,7 +175,7 @@
           if (storedDevice()?.owner === observedAccount.owner) trace(observedAccount.owner,'Session momentanément absente');
         } catch { /* Storage may also be temporarily unavailable. */ }
       }
-      clearNotice();
+      clearAccountUI();
       generation++;
       observedAccount = null;
       observation = null;
@@ -178,7 +184,7 @@
     }
     if (!db) return;
     if (observedAccount?.owner !== owner) {
-      clearNotice();
+      if (observedAccount) clearAccountUI();
       generation++;
       observedAccount = {owner, db};
       checked = false;
@@ -246,7 +252,7 @@
           if (error || !owner || (session && session.user?.id !== owner) ||
               (device && device.owner !== owner)) return false;
           generation++;
-          clearNotice();
+          clearAccountUI();
           checked = false;
           if (device) trace(owner,'Déconnexion volontaire');
           if (session) rememberIntent(owner,{...intent(owner),paused:marker(session)});

@@ -126,7 +126,7 @@ function pushFixture(t) {
         if (name==='claim_web_push_recovery') {
           if (failRecovery) return {error:new Error('offline')};
           const data=pendingRecovery;
-          pendingRecovery=null;
+          if (!data?.deferred) pendingRecovery=null;
           return {data};
         }
         if (name==='register_web_push') {
@@ -138,7 +138,7 @@ function pushFixture(t) {
             await hold.wait;
           }
           const id = row?.id || (rows.size ? otherUser : device);
-          rows.set(args.p_proof,{owner:args.p_owner,endpoint:args.p_endpoint,id,state:'active'});
+          rows.set(args.p_proof,{owner:args.p_owner,endpoint:args.p_endpoint,id,state:'active',key:args.p_p256dh});
           return {data:id};
         }
         if (name==='disable_web_push' && row) row.state='revoked';
@@ -158,12 +158,13 @@ function pushFixture(t) {
     const dom = new JSDOM(shell,{url:scope,runScripts:'outside-only'});
     t.after(() => dom.window.close());
     const w=dom.window;
+    Object.defineProperty(w.crypto,'subtle',{value:crypto.subtle});
     const dialog=w.document.querySelector('dialog');
     dialog.showModal=()=>{dialog.open=true;};
     dialog.close=()=>{dialog.open=false;};
     w.eval(source('js/web-push-settings.js').replace(/^export /gm,'')+'\nwindow.pushSettings={openSettings,reconcileDevice};');
     Object.assign(w,{
-      isSecureContext:true,PushManager:{},Notification:permission,Response,AbortSignal,
+      isSecureContext:true,PushManager:{},Notification:permission,Response,AbortSignal,TextEncoder,
       caches:{open:async()=>({
         put:async (_key,value)=>{if(cacheFailure)throw new Error("cache");bound=await value.text();},
         match:async()=>bound?new Response(bound):undefined,
@@ -387,7 +388,7 @@ test('returning to a kept-alive page renews a browser-expired subscription witho
   Object.defineProperty(browser.w.document,'visibilityState',{value:'visible'});
   const before=f.rpcCalls.length;
   browser.w.document.dispatchEvent(new browser.w.Event('visibilitychange'));
-  await settle();
+  await browser.reconcile();
   assert.equal(f.created,1);
   assert.equal(f.rpcCalls.length,before);
   f.subscription.expirationTime=Date.now()-1;
@@ -441,6 +442,41 @@ test('subscription change reconciles the browser endpoint without prompting or r
   signal();await browser.reconcile();
   assert.equal(f.registrations(),2);
   assert.equal(f.permissionRequests,1);
+});
+
+test('key rotation at a stable URL and a legacy proof refresh the server without a new subscription',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), app=dashboard(browser);
+  browser.open();await settle();await browser.click('enable');await browser.reconcile();
+  const original=browser.local();
+  browser.w.testLifecycle.rememberDevice({...original,keyDigest:null});
+  app.show();await browser.reconcile();
+  assert.equal(f.registrations(),2);
+  const rotate=(key,auth)=>{f.subscription.toJSON=()=>({keys:{p256dh:key,auth}});};
+  rotate('new-public','new-auth');
+  app.show();await browser.reconcile();
+  assert.equal(f.rows.get(original.proof).key,'new-public');
+  assert.notEqual(browser.local().keyDigest,original.keyDigest);
+  rotate('new-public','updated-auth');
+  app.show();await browser.reconcile();
+  assert.equal(f.registrations(),4);
+  assert.equal(f.unsubscribed,0);
+  assert.equal(f.created,1);
+  assert.doesNotMatch(JSON.stringify(browser.local()),/new-public|updated-auth/);
+});
+
+test('rotation while registration is in flight cannot bind obsolete keys',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  browser.open();await settle();
+  const hold=f.holdRegistration();
+  const activation=browser.click('enable');
+  await hold.entered;
+  f.subscription.toJSON=()=>({keys:{p256dh:'rotated',auth:'rotated-auth'}});
+  hold.release();await activation;
+  assert.equal(f.bound,'');
+  assert.equal(browser.local().checkedAt,0);
+  assert.equal(await browser.reconcile(),'active');
+  assert.equal(f.rows.get(browser.local().proof).key,'rotated');
+  assert.equal(f.bound,device);
 });
 
 test('blocked permission prompts for action on the dashboard, recovery and logout clear notices',async t=>{
@@ -497,6 +533,52 @@ test('a recovery failure preserves the active binding and retries on reconnect',
   assert.equal(JSON.stringify(browser.w.testLifecycle.diagnostics(user)).includes('https:'),false);
   await browser.click('disable');
   assert.equal(app.notice(),null);
+});
+
+test('concurrent delivery defers recovery with two bounded retries and no fresh marker',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), app=dashboard(browser);
+  browser.open();await settle();await browser.click('enable');
+  browser.w.Date.now=()=>Date.now()+60000;
+  const timers=[];
+  browser.w.setTimeout=(fn,delay)=>timers.push({fn,delay});
+  f.recovery({deferred:true});
+  await browser.reconcile();
+  assert.equal(browser.local().checkedAt,0);
+  assert.equal(app.notice(),null);
+  assert.equal(timers[0].delay,75000);
+  await timers[0].fn();
+  assert.equal(timers[1].delay,240000);
+  await timers[1].fn();
+  assert.equal(timers.length,2);
+  assert.equal(browser.local().checkedAt,0);
+  assert.equal(f.rpcCalls.filter(call=>call.name==='claim_web_push_recovery').length,3);
+  f.recovery({videos:8});
+  app.show();await browser.reconcile();
+  assert.match(app.notice().textContent,/8 nouvelles vidéos/);
+  assert.ok(browser.local().checkedAt);
+});
+
+test('a delayed claim cannot run after opt-out or direct account change',async t=>{
+  for (const change of ['disable','switch']) {
+    const f=pushFixture(t), browser=f.browserTab(), app=dashboard(browser);
+    browser.open();await settle();await browser.click('enable');
+    browser.w.Date.now=()=>Date.now()+60000;
+    let retry;
+    browser.w.setTimeout=fn=>{retry=fn;};
+    f.recovery({deferred:true});
+    await browser.reconcile();
+    f.recovery({videos:8});
+    if(change==='disable') await browser.click('disable');
+    else {
+      f.setSession(otherUser,'session-other');
+      await browser.reconcile(otherUser);
+      assert.equal(browser.dialog.open,false);
+      assert.equal(browser.dialog.querySelector('[data-push-log]'),null);
+    }
+    await retry();
+    assert.equal(f.rpcCalls.filter(call=>call.name==='claim_web_push_recovery').length,1);
+    assert.equal(app.notice(),null);
+  }
 });
 
 test('failed cache invalidation blocks logout even when unsubscribe succeeds',async t=>{
@@ -582,7 +664,7 @@ test('an unknown historical disable preserves consent and needs confirmation',as
   f.rows.get(proof).state='unknown_disabled';
   const next=f.browserTab();
   next.w.Date.now=()=>Date.now()+60000;
-  next.open();await settle();
+  next.open();await settle();await f.withLock(()=>{});await settle();
   assert.match(next.status(),/motif inconnu/);
   assert.equal(f.bound,'');
   assert.equal(f.registrations(),1);
