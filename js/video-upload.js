@@ -5,7 +5,7 @@
   const uploadId = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
   const mimeTypes = new Map([['mov','video/quicktime'],['mp4','video/mp4'],['m4v','video/x-m4v'],['webm','video/webm']]);
 
-  async function mount({db,state,loadVideos}) {
+  async function mount({db,state,loadVideos,onSpaceReady}) {
     const {groupId,playerId,isCoach,config} = state;
     const owner = state.user?.id, route = location.search;
     if (state.reference || !groupId || !playerId || !owner) return;
@@ -54,9 +54,11 @@
       }
     } else card.classList.remove('hidden');
 
+    const invalidateSpace = onSpaceReady?.({checkSession,current});
     db.auth.onAuthStateChange?.((_event,session) => {
       if (session?.user?.id === owner) return;
       cancelled = true;
+      invalidateSpace?.();
       transfer?.abort();
       pending = null;
       card.classList.add('hidden');
@@ -69,6 +71,11 @@
       const token = await checkSession();
       const {data,error} = await db.functions.invoke('player-drive',{headers:{Authorization:'Bearer '+token},body});
       if (error || !data || data.error) {
+        if (body.action === 'init_upload' && error?.context?.status === 409) {
+          let detail;
+          try { detail = await error.context.clone().json(); } catch { /* Use the generic upload error. */ }
+          if (detail?.code === 'reload_required') throw new Error('Recharge la page pour mettre à jour le module vidéo avant de réessayer.');
+        }
         if (error?.context?.status === 403) throw new Error('Tu n’as pas accès au dossier vidéo de ce joueur.');
         throw new Error(body.action === 'init_upload'
           ? 'Préparation impossible. Vérifie la connexion et le dossier Drive.'
@@ -123,20 +130,21 @@
       try {
         if (pending?.file !== file) {
           status.textContent = 'Préparation de l’envoi…';
-          const init = await invoke({...metadata,action:'init_upload'});
+          const init = await invoke({...metadata,action:'init_upload',...(!isCoach ? {signed_upload:true} : {})});
           await checkSession();
-          if (!init.upload_url || (isCoach && (init.player_id !== playerId || !uploadId.test(init.upload_id) ||
-              !/^https:\/\/www\.googleapis\.com\/upload\/drive\/v3\/files\?/.test(init.upload_url)))) {
+          if (init.player_id !== playerId || typeof init.upload_id !== 'string' || !uploadId.test(init.upload_id) ||
+              !/^https:\/\/www\.googleapis\.com\/upload\/drive\/v3\/files\?/.test(init.upload_url)) {
             throw new Error('Destination non confirmée. Aucune vidéo envoyée.');
           }
           await put(init.upload_url,file,mime);
-          if (isCoach && current()) pending = {file,id:init.upload_id};
+          if (!current()) throw new Error('Compte ou espace modifié. Recharge la page.');
+          pending = {file,id:init.upload_id};
         }
-        if (isCoach) final.upload_id = pending?.id;
+        final.upload_id = pending.id;
         status.textContent = 'Vérification dans Google Drive…';
         const result = await invoke(final);
         await checkSession();
-        if (isCoach && (!result.ok || !result.video_id)) throw new Error('Dépôt non confirmé. Réessaie la vérification.');
+        if (result.ok !== true || !result.video_id) throw new Error('Dépôt non confirmé. Réessaie la vérification.');
         pending = null;
         send.textContent = 'Envoyer la vidéo';
         fileInput.value = title.value = comment.value = '';

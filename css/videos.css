@@ -100,3 +100,5 @@ input,textarea,select{background:#fff!important;color:var(--text)!important;bord
 .upload .field,.upload input,.upload .grid2{min-width:0}
 .upload #uploadDestination{margin-top:3px;overflow-wrap:anywhere}
 .upload #uploadStatus{overflow-wrap:anywhere}
+#analysisDialogText{white-space:pre-line;overflow-wrap:anywhere}
+#videoActionStatus:not(:empty){margin:12px 0;overflow-wrap:anywhere}

@@ -61,7 +61,7 @@ async function loadVideoPage({client,url='https://local.test/videos.html?group=g
   w.requestAnimationFrame=callback=>{callback();return 1};
   w.cancelAnimationFrame=()=>{};
   const context=dom.getInternalVMContext();
-  for (const script of ['js/video-annotations.js','js/video-upload.js']) {
+  for (const script of ['js/video-annotations.js','js/video-upload.js','js/video-trash.js']) {
     if (!w.document.querySelector('script[src="'+script+'"]')) throw new Error('Missing script '+script);
     const filename=path.join(root,script);
     new vm.Script(fs.readFileSync(filename,'utf8'),{filename}).runInContext(context);

@@ -18,8 +18,8 @@ function sandbox(){
     auth:{getUser:async()=>({data:{user:{id:state.uid}}})},
     rpc:async(name,args)=>{
       assert.equal(name,'get_player_video_config');
-      if(!args.p_player_id&&state.uid!==player)return {error:{}};
-      return {data:[{player_id:args.p_player_id||target,drive_folder_id:state.folder}]};
+      if(!args.p_player_id&&state.uid!==(state.account||player))return {error:{}};
+      return {data:[{player_id:args.p_player_id||state.target||target,drive_folder_id:state.folder}]};
     }
   };
   const admin={from(table){
@@ -158,25 +158,70 @@ test('a Drive ID indexed by someone else is never overwritten or returned',async
   assert.deepEqual(s.reads,[]);
 });
 
-test('legacy player flow preserves comments, avoids coach collisions and permits delayed manual sync',async()=>{
+test('signed player flow preserves comments, avoids coach collisions and permits delayed manual sync',async()=>{
   const s=sandbox();
   await s.call('init_upload');
   s.uid=player;
   const legacy={player_id:undefined};
-  await s.call('finalize_upload',legacy,409);
-  const init=await s.call('init_upload',legacy);
-  assert.equal(init.upload_id,undefined);
+  assert.match((await s.call('finalize_upload',legacy,400)).error,/Recharge/);
+  const calls=s.calls;
+  const rejected=await s.call('init_upload',legacy,409);
+  assert.equal(rejected.code,'reload_required');
+  assert.match(rejected.error,/Recharge/);
+  assert.equal(s.calls,calls);
+  const init=await s.call('init_upload',{...legacy,signed_upload:true});
+  assert.match(init.upload_id,/^[0-9a-f-]{36}$/);
+  assert.match(s.files[1].appProperties.kcPlayerUpload,/^[a-f0-9]{64}$/);
   await s.call('sync',legacy);
   assert.equal(s.videos.length,0);
-  const v=await s.call('finalize_upload',{...legacy,comment:'player comment'});
+  const v=await s.call('finalize_upload',{...legacy,upload_id:init.upload_id,comment:'player comment'});
   assert.equal(v.drive_file_id,'file-1');
   assert.equal(s.videos[0].player_comment,'player comment');
   assert.equal(s.videos[0].uploaded_by,player);
   assert.deepEqual(s.reads,[]);
-  await s.call('init_upload',legacy);
+  await s.call('init_upload',{...legacy,signed_upload:true});
   s.files[2].createdTime=new Date(Date.now()-6*60000).toISOString();
   await s.call('sync',legacy);
   assert.equal(s.videos.length,2);
   assert.equal(s.videos[1].drive_file_id,'file-2');
   assert.equal(s.videos[1].status,'seen');
+});
+
+test('players cannot claim legacy, unrelated, ambiguous or stale Drive deposits',async()=>{
+  const s=sandbox();
+  s.uid=player;
+  const self={player_id:undefined};
+  const {upload_id}=await s.call('init_upload',{...self,signed_upload:true});
+  const finalize={...self,upload_id};
+  const [file]=s.files;
+  s.files=[{...file,id:'legacy',appProperties:{kcPlayerUpload:'1'}},
+    {...file,id:'manual',appProperties:undefined}];
+  await s.call('finalize_upload',finalize,409);
+  s.files.push(file,{...file,id:'duplicate'});
+  await s.call('finalize_upload',finalize,409);
+  s.files.pop();
+  for(const diff of [{group_id:id(90)},{upload_id:id(99)},{mime_type:'video/webm'},{size_bytes:42},{file_name:'other.mp4'}]){
+    await s.call('finalize_upload',{...finalize,...diff},409);
+  }
+  s.account=s.uid=other;
+  await s.call('finalize_upload',finalize,409);
+  s.account=s.uid=player;
+  s.folder='new-folder';
+  await s.call('finalize_upload',finalize,409);
+  s.folder='folder';
+  s.target=second;
+  await s.call('finalize_upload',finalize,409);
+  s.target=target;
+  s.onList=()=>{s.target=second;};
+  await s.call('finalize_upload',finalize,403);
+  assert.deepEqual(s.videos,[]);
+  s.onList=null;
+  s.target=target;
+  await s.call('sync',self);
+  assert.deepEqual(s.videos.map(v=>v.drive_file_id),['manual']);
+  s.files[0].createdTime=new Date(Date.now()-6*60000).toISOString();
+  await s.call('sync',self);
+  assert.deepEqual(s.videos.map(v=>v.drive_file_id),['manual','legacy']);
+  assert.ok(s.videos.every(v=>v.uploaded_by==null));
+  assert.equal((await s.call('finalize_upload',finalize)).drive_file_id,file.id);
 });
