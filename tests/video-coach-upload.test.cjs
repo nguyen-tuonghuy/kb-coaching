@@ -86,6 +86,7 @@ test('coach targets the named player and group, sends one mobile file and keeps 
   assert.equal(bodies().length,2);
   for(const body of bodies()){
     assert.equal(body.player_id,'p1');
+    assert.ok(!Object.hasOwn(body,'signed_upload'));
     assert.equal(body.group_id,'g1');
     assert.equal(body.file_name,'film.MOV');
     assert.equal(body.mime_type,'video/quicktime');
@@ -154,19 +155,67 @@ test('coach retries verification without another PUT and never announces success
 });
 
 test('player upload remains open with player comment and no coach identifiers',async t=>{
-  const ui=await setup(t,{url:'https://local.test/videos.html?group=g1',init:()=>ok({upload_url})});
+  const ui=await setup(t,{url:'https://local.test/videos.html?group=g1'});
   assert.equal(ui.$('#uploadCard').classList.contains('hidden'),false);
   assert.ok(ui.toggle.classList.contains('hidden'));
   ui.choose('image.png','image/png');await ui.send();
   assert.equal(ui.bodies().length,0);
   ui.choose('file.mp4','video/mp4');
   ui.$('#commentInput').value=' Mon commentaire ';
+  ui.$('#titleInput').value=' Service ';
   await ui.send();
   assert.equal(ui.bodies().length,2);
   for(const body of ui.bodies()){
     assert.ok(!Object.hasOwn(body,'player_id'));
-    assert.ok(!Object.hasOwn(body,'upload_id'));
   }
+  assert.equal(ui.bodies()[0].signed_upload,true);
+  assert.ok(!Object.hasOwn(ui.bodies()[1],'signed_upload'));
+  assert.ok(!Object.hasOwn(ui.bodies()[0],'upload_id'));
+  assert.equal(ui.bodies()[1].upload_id,upload_id);
+  assert.equal(ui.bodies()[1].title,'Service');
   assert.equal(ui.bodies()[1].comment,'Mon commentaire');
   assert.match(ui.$('#uploadStatus').textContent,/envoyée au staff/);
+});
+
+test('player refuses legacy initialization or an unexpected player before any PUT',async t=>{
+  for(const response of [{upload_url,player_id:'p1'},{...init,player_id:'p2'},{...init,upload_id:'bad'}]){
+    const ui=await setup(t,{url:'https://local.test/videos.html?group=g1',init:()=>ok(response)});
+    ui.choose();await ui.send();
+    assert.equal(ui.puts.length,0);
+    assert.equal(ui.bodies().length,1);
+    assert.match(ui.$('#uploadStatus').textContent,/Destination non confirmée/);
+  }
+});
+
+test('player retries only verification with the original upload ID and staff message',async t=>{
+  let attempt=0;
+  const ui=await setup(t,{url:'https://local.test/videos.html?group=g1',
+    finalize:()=>++attempt===1?ok({ok:true}):ok({ok:true,video_id:'v1'})});
+  ui.choose();
+  ui.$('#titleInput').value='Frappe';
+  ui.$('#commentInput').value='À revoir';
+  await ui.send();
+  assert.match(ui.$('#uploadStatus').textContent,/non confirmé/);
+  assert.equal(ui.$('#uploadBtn').textContent,'Vérifier à nouveau');
+  await ui.send();
+  assert.equal(ui.puts.length,1);
+  assert.equal(ui.bodies().length,3);
+  for(const body of ui.bodies().slice(1)){
+    assert.equal(body.action,'finalize_upload');
+    assert.equal(body.upload_id,upload_id);
+    assert.equal(body.title,'Frappe');
+    assert.equal(body.comment,'À revoir');
+    assert.ok(!Object.hasOwn(body,'player_id'));
+  }
+  assert.match(ui.$('#uploadStatus').textContent,/envoyée au staff/);
+});
+
+test('player sees a reload prompt on outdated initialization before any PUT',async t=>{
+  const context=new Response(JSON.stringify({code:'reload_required'}),{status:409});
+  const ui=await setup(t,{url:'https://local.test/videos.html?group=g1',init:()=>({error:{context}})});
+  ui.choose();await ui.send();
+  assert.equal(ui.bodies()[0].signed_upload,true);
+  assert.equal(ui.puts.length,0);
+  assert.equal(context.bodyUsed,false);
+  assert.match(ui.$('#uploadStatus').textContent,/Recharge la page/);
 });

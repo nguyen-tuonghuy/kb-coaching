@@ -149,6 +149,7 @@
       </div>
     </section>
 
+    <div class="small" role="status" tabindex="-1" id="videoActionStatus"></div>
     <section class="videoList" id="videoList"><div class="small">Chargement…</div></section>
   </main>
 </div>
@@ -184,6 +185,7 @@
 <script src="js/video-references.js"></script>
 <script src="js/video-annotations.js"></script>
 <script src="js/video-upload.js"></script>
+<script src="js/video-trash.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
 const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
@@ -306,7 +308,7 @@ async function init(){
     const accesses=data||[];
     if(!accesses.length)throw new Error("Aucun espace joueur n'est lié à ce compte.");
     const chosen=(requestedGroup && accesses.find(a=>a.group_id===requestedGroup))||accesses[0];
-    state.groupId=chosen.group_id;state.playerId=chosen.player_id;state.playerName=chosen.player_name||'Joueur';state.groupName=chosen.group_name||'';
+    state.groupId=chosen.group_id;state.playerId=chosen.player_id;state.playerName=chosen.player_name?.trim()||'';state.groupName=chosen.group_name?.trim()||'';
     const {data:cfg,error:cfgError}=await db.rpc('get_player_video_config',{p_group_id:state.groupId,p_player_id:state.playerId});
     if(cfgError)throw cfgError;
     state.config=cfg?.[0]||null;
@@ -343,7 +345,13 @@ function configureUI(){
   $('#subtitle').textContent=state.groupName||'';
   $('#modeLabel').textContent=state.isCoach?'Analyse entraîneur':'Espace joueur';
   $('#staffNotice').classList.toggle('hidden',!state.isCoach);
-  void window.KinballVideoUpload?.mount({db,state,loadVideos});
+  void window.KinballVideoUpload?.mount({db,state,loadVideos,onSpaceReady:({checkSession,current})=>{
+    state.trash = window.KinballVideoTrash?.create({
+      db,state,checkSession,current,loadVideos,renderVideos,closeVideo,closeNotePopup,showAnalysisDialog,closeAnalysisDialog
+    });
+    state.trash?.attach();
+    return ()=>state.trash?.invalidate();
+  }});
 
   const cfg=state.config||{};
   $('#driveLink').classList.toggle('hidden',!cfg.drive_folder_id);
@@ -371,11 +379,12 @@ function configureUI(){
   }
 }
 
-async function loadVideos(){
+async function loadVideos(stillCurrent=()=>true){
   setStatus('Chargement des vidéos…');
   const {data,error}=await db.rpc('get_player_videos',{p_group_id:state.groupId,p_player_id:state.playerId});
   if(error)throw error;
-  state.videos=data||[];
+  if(!stillCurrent())return;
+  state.videos=(data||[]).filter(video=>!state.trash?.removed.has(video.id));
   renderVideos();
   setStatus('');
 }
@@ -403,6 +412,7 @@ function renderVideos(){
   }).join('');
   box.querySelectorAll('[data-play]').forEach(b=>b.onclick=()=>requestOpenVideo(b.dataset.play));
   box.querySelectorAll('[data-seen]').forEach(b=>b.onclick=()=>markSeen(b.dataset.seen));
+  state.trash?.attach();
 }
 
 async function syncDrive(){
@@ -458,22 +468,26 @@ function closeAnalysisDialog(result='cancel'){
   if(backdrop.classList.contains('hidden'))return;
   backdrop.classList.add('hidden');
   backdrop.setAttribute('aria-hidden','true');
+  document.querySelector('.shell').inert=false;
   const resolve=state.dialogResolve,lastFocus=state.dialogLastFocus;
   state.dialogResolve=null;state.dialogLastFocus=null;
   resolve?.(result);
   lastFocus?.focus?.();
 }
-function showAnalysisDialog({title,text,primary,secondary=''}){
+function showAnalysisDialog({title,text,primary,secondary='',destructive=false}){
   if(state.dialogResolve)return Promise.resolve('cancel');
   state.dialogLastFocus=document.activeElement;
   $('#analysisDialogTitle').textContent=title;
   $('#analysisDialogText').textContent=text;
   $('#analysisDialogPrimary').textContent=primary;
+  $('#analysisDialogPrimary').classList.toggle('dangerAction',destructive);
+  $('#analysisDialogPrimary').classList.toggle('primary',!destructive);
   $('#analysisDialogSecondary').textContent=secondary;
   $('#analysisDialogSecondary').classList.toggle('hidden',!secondary);
   const backdrop=$('#analysisDialogBackdrop');
   backdrop.classList.remove('hidden');backdrop.setAttribute('aria-hidden','false');
-  requestAnimationFrame(()=>$('#analysisDialogPrimary').focus());
+  document.querySelector('.shell').inert=true;
+  $(destructive?'#analysisDialogCancel':'#analysisDialogPrimary').focus();
   return new Promise(resolve=>{state.dialogResolve=resolve});
 }
 
@@ -1007,7 +1021,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&!$('#notePopupBackdrop').classList.contains('hidden')){e.preventDefault();closeNotePopup();return}
   if($('#playerBox').classList.contains('hidden'))return;
   const tag=(document.activeElement?.tagName||'').toLowerCase();
-  if(['input','textarea','select'].includes(tag)||document.activeElement?.closest('#technicalReferences,#uploadCard,#toggleCoachUpload'))return;
+  if(['input','textarea','select'].includes(tag)||document.activeElement?.closest('#technicalReferences,#uploadCard,#toggleCoachUpload,[data-trash-video]'))return;
   if(e.key==='ArrowLeft'){e.preventDefault();step(-1)}
   else if(e.key==='ArrowRight'){e.preventDefault();step(1)}
   else if(e.key===' '){e.preventDefault();togglePlay()}
