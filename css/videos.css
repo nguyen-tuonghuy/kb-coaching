@@ -96,3 +96,7 @@ input,textarea,select{background:#fff!important;color:var(--text)!important;bord
 .startupScreen{background:var(--bg)!important;color:var(--text)!important}
 .startupScreenInner{background:#FFFFFF;border:1px solid var(--line);border-radius:18px;padding:24px 28px;box-shadow:0 12px 34px rgba(15,23,42,.10)}
 .startupScreenText{color:var(--muted)!important}
+
+.upload .field,.upload input,.upload .grid2{min-width:0}
+.upload #uploadDestination{margin-top:3px;overflow-wrap:anywhere}
+.upload #uploadStatus{overflow-wrap:anywhere}
