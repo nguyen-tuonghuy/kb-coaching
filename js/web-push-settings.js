@@ -41,6 +41,38 @@ const labels = {
   unavailable: 'Les notifications push ne sont pas encore disponibles pour ce compte.',
 };
 
+function recoveryText(counts) {
+  const items = [];
+  for (const [category, singular, plural] of [
+    ['videos','nouvelle vidéo','nouvelles vidéos'],
+    ['annotations','analyse ou annotation','analyses ou annotations'],
+    ['messages','nouveau message','nouveaux messages'],
+    ['training','collecte ouverte','collectes ouvertes'],
+  ]) {
+    const n = counts?.[category];
+    if (Number.isSafeInteger(n) && n > 0) items.push(n + ' ' + (n === 1 ? singular : plural));
+  }
+  return items.length ? 'Pendant l’interruption des notifications, tu as reçu ' + items.join(', ') + '.' : '';
+}
+
+// Claim only from a visible, authenticated screen able to present the summary.
+// Failures leave the repaired subscription intact and the next check retryable.
+async function recover(db, owner, lifecycle, guard, device) {
+  const visible = () => document.visibilityState === 'visible' && document.querySelector('.app > .top')
+    && window.KinballCoach?.app?.currentUser?.id === owner && Notification.permission === 'granted';
+  if (!lifecycle.notice || !visible()) return;
+  try {
+    await guard();
+    if (await lifecycle.getBinding() !== device.id || !visible()) return;
+    const counts = await rpc(db,'claim_web_push_recovery',{p_proof:device.proof});
+    await guard();
+    if (await lifecycle.getBinding() !== device.id || !visible()) return;
+    const text = recoveryText(counts);
+    if (text) lifecycle.notice(owner,text,false);
+    lifecycle.rememberDevice({...device,checkedAt:Date.now()});
+  } catch { lifecycle.trace?.(owner,'Récapitulatif différé'); }
+}
+
 export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
   const { storedDevice, rememberDevice, intent, rememberIntent, sessionFor, marker,
     getBinding, binding, retireDisplay, removeDevice, pendingCleanup, flushRevocation, generation } = lifecycle;
@@ -62,8 +94,10 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     if (paused && (paused === marker(session) || paused === "unknown")) return 'disabled';
     if (!navigator.locks) return 'noLock';
     if (!explicit && !intent(owner).enabled) return 'disabled';
-    if (Notification.permission === 'denied') return 'blocked';
-    if (Notification.permission !== 'granted') return 'repair';
+    if (Notification.permission !== 'granted') {
+      lifecycle.trace?.(owner, Notification.permission === 'denied' ? 'Autorisation bloquée' : 'Autorisation à confirmer');
+      return Notification.permission === 'denied' ? 'blocked' : 'repair';
+    }
     const registration = await navigator.serviceWorker.getRegistration();
     if (!registration?.active) return 'preparing';
 
@@ -113,10 +147,19 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     const replace = subscription && (!device || legacy || device.conflict || server.state === 'revoked' ||
       (server.state === 'expired' && server.matches) || differentKey ||
       (subscription.expirationTime && subscription.expirationTime <= Date.now()));
+    const finish = async id => {
+      const pending = server.state === 'expired' || server.recovery_pending;
+      const saved = {...device,conflict:false,id,endpoint:subscription.endpoint,
+        checkedAt:pending ? 0 : Date.now(),sessionMarker:marker(session)};
+      rememberDevice(saved);
+      if (attempted) reportRepair(true);
+      attempted = false;
+      if (pending) await recover(db,owner,lifecycle,guard,saved);
+      return 'active';
+    };
     if (server.state === 'active' && server.matches && !replace && bound === server.id) {
       await guard();
-      rememberDevice({...device,id:server.id,endpoint:subscription.endpoint,checkedAt:Date.now(),sessionMarker:marker(session)});
-      return 'active';
+      return await finish(server.id);
     }
     attempted = !explicit;
     await guard();
@@ -124,13 +167,17 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
       await binding(server.id);
       try { await guard(); }
       catch (error) { await retireDisplay(registration); throw error; }
-      rememberDevice({...device,id:server.id,endpoint:subscription.endpoint,checkedAt:Date.now(),sessionMarker:marker(session)});
-      if (attempted) reportRepair(true);
-      attempted = false;
-      return 'active';
+      return await finish(server.id);
     }
+    if (server.state === 'expired') lifecycle.trace?.(owner,'Abonnement invalidé par le fournisseur');
+    if (device && !subscription) lifecycle.trace?.(owner,'Abonnement navigateur absent');
+    if (device && subscription && device.endpoint !== subscription.endpoint) lifecycle.trace?.(owner,'Abonnement navigateur remplacé');
     if (replace || !subscription) await retireDisplay(registration);
     if (replace) {
+      // The browser can rotate its subscription while Supabase is responding.
+      if ((await registration.pushManager.getSubscription())?.endpoint !== subscription.endpoint) return 'unknown';
+      await guard();
+      lifecycle.trace?.(owner, differentKey ? 'Changement de clé serveur' : 'Renouvellement de l’abonnement navigateur');
       if (await subscription.unsubscribe() !== true) return 'repair';
       subscription = null;
     }
@@ -158,10 +205,8 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     await binding(id);
     try { await guard(); }
     catch (error) { await retireDisplay(registration); throw error; }
-    rememberDevice({...device,conflict:false,id,endpoint:subscription.endpoint,checkedAt:Date.now(),sessionMarker:marker(session)});
-    if (attempted) reportRepair(true);
-    attempted = false;
-    return 'active';
+    lifecycle.trace?.(owner,'Abonnement enregistré');
+    return await finish(id);
   } catch (error) {
     if (error?.code === '23505' && generation() === epoch) {
       const device = storedDevice();
@@ -171,9 +216,13 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
       return 'conflict';
     }
     // Network/storage failures leave consent and the known subscription available for a later retry.
+    lifecycle.trace?.(owner,'Vérification interrompue');
     return 'unknown';
   } finally {
-    if (attempted && generation() === epoch) reportRepair(false);
+    if (attempted && generation() === epoch) {
+      lifecycle.trace?.(owner,'Réparation différée');
+      reportRepair(false);
+    }
   }
 }
 
@@ -182,14 +231,49 @@ export function openSettings(db, owner, lifecycle) {
   const dialog = document.querySelector('#webPushDialog');
   if (!owner || !dialog || dialog.open) return;
   const status = dialog.querySelector('[role=status]');
+  dialog.querySelector('details[data-push-log]')?.remove();
+  const details = document.createElement('details');
+  details.dataset.pushLog = '';
+  const summary = document.createElement('summary');
+  summary.textContent = 'Diagnostic de cet appareil';
+  const log = document.createElement('ul');
+  details.append(summary,log);
+  status.after(details);
+  details.ontoggle = async () => {
+    if (!details.open) return;
+    log.replaceChildren();
+    try { await sessionFor(db,owner); }
+    catch { log.textContent = 'Reconnecte-toi pour consulter ce diagnostic.'; return; }
+    const entries = lifecycle.diagnostics?.(owner) || [];
+    try {
+      const device = storedDevice();
+      const cache = await caches.open('kc-device-binding-v1');
+      const receipt = await (await cache.match(new URL('__push-last-show',location.href)))?.json();
+      if (device?.owner === owner && device.id && receipt?.device === device.id && receipt.at > Date.now()-30*86400000) {
+        entries.unshift({at:receipt.at,reason:'Dernier affichage accepté par le navigateur (lecture inconnue)'});
+      }
+    } catch { /* The local history is available offline. */ }
+    if (!entries.length) log.textContent = 'Aucun événement récent.';
+    for (const {at,reason} of entries) {
+      const item = document.createElement('li');
+      item.textContent = new Date(at).toLocaleString('fr-FR') + ' · ' + reason;
+      log.append(item);
+    }
+  };
   const buttons = Object.fromEntries(['enable', 'disable', 'test', 'save'].map(action =>
     [action, dialog.querySelector(`[data-push-action="${action}"]`)]));
   const fields = Object.fromEntries(CATEGORIES.map(category => [category, dialog.querySelector(`[name="${category}"]`)]));
   let pending = false, active = false, available = true, applicable = false, preferencesLoaded = false;
   const sync = () => {
-    buttons.enable.disabled = pending || active || !available || !applicable || !navigator.locks || pendingCleanup(owner);
-    buttons.disable.disabled = pending || (!intent(owner).enabled && !pendingCleanup(owner));
-    buttons.test.disabled = pending || !active || !applicable;
+    try {
+      const cleanup = pendingCleanup(owner);
+      buttons.enable.disabled = pending || active || !available || !applicable || !navigator.locks || cleanup;
+      buttons.disable.disabled = pending || (!intent(owner).enabled && !cleanup);
+      buttons.test.disabled = pending || !active || !applicable;
+    } catch {
+      buttons.enable.disabled = buttons.disable.disabled = buttons.test.disabled = true;
+      status.textContent = 'Stockage du navigateur indisponible. Réessaie après avoir rétabli l’accès aux données du site.';
+    }
     buttons.save.disabled = pending || !preferencesLoaded;
     Object.values(fields).forEach(field => { field.disabled = buttons.save.disabled; });
   };
@@ -216,6 +300,7 @@ export function openSettings(db, owner, lifecycle) {
       return reconcileDevice(db, owner, lifecycle, true);
     });
     active = state === 'active';
+    lifecycle.showState?.(owner,state);
     status.textContent = labels[state];
   }, 'Impossible d’activer les notifications sur cet appareil.');
   buttons.disable.onclick = () => report(async () => {
@@ -223,10 +308,12 @@ export function openSettings(db, owner, lifecycle) {
       const done = await deviceLock(async () => {
         await sessionFor(db,owner);
         rememberIntent(owner,{enabled:false,optOut:crypto.randomUUID()});
+        lifecycle.trace?.(owner,'Désactivation volontaire');
         if (storedDevice()?.owner === owner) return (await removeDevice(db,owner)).done;
         return lifecycle.flushRevocation(db,owner);
       });
       status.textContent = labels[done ? 'disabled' : 'cleanup'];
+      lifecycle.showState?.(owner,done ? 'disabled' : 'cleanup');
     } finally { active = false; }
   }, 'Désactivation incomplète. Réessaie depuis cet appareil.');
   buttons.test.onclick = () => report(async () => {
@@ -257,6 +344,7 @@ export function openSettings(db, owner, lifecycle) {
     }
     if (issue && !pendingCleanup(owner)) { status.textContent = issue; return; }
     const state = await deviceLock(() => reconcileDevice(db, owner, lifecycle));
+    lifecycle.showState?.(owner,state);
     if (state === 'disabled') available = Boolean(await rpc(db, 'web_push_public_key'));
     active = state === 'active';
     if (state !== 'disabled') available = state !== 'unavailable';

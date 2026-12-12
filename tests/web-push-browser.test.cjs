@@ -15,30 +15,38 @@ const scope = 'https://test.example/kb-coaching/';
 
 test('service worker preserves activation, filters device and safely routes clicks', async () => {
   const handlers = {}, shown = [], focused = [], opened = [], deleted = [];
-  let binding = device, windows = [];
+  let binding = device, windows = [], receipt;
   const workerNavigator = {locks:{request:(_key,fn)=>fn()}};
   const registration = {
     scope, showNotification(title, options) { shown.push({ title, ...options }); },
   };
   vm.runInNewContext(source('service-worker.js'), {
-    URL, URLSearchParams,
+    URL, URLSearchParams, Response,
     self: { addEventListener: (name, fn) => { handlers[name] = fn; }, navigator:workerNavigator, registration, clients: { claim: async () => {} } },
     caches: {
       keys: async () => ['kinball-coach-old', 'kc-device-binding-v1'],
       delete: async key => deleted.push(key),
-      open: async () => ({ match: async () => ({ text: async () => binding }) }),
+      open: async () => ({ match: async () => ({ text: async () => binding }),
+        put: async (key,value) => {receipt=await value.json();} }),
     },
     clients: { claim: async () => {}, matchAll: async () => windows, openWindow: async url => opened.push(url) },
   });
   const invoke = (name, event) => handlers[name]({ ...event, waitUntil: promise => { event.promise = promise; } }) || event.promise;
   await invoke('activate', {});
   assert.deepEqual(deleted, ['kinball-coach-old']);
+  const signals=[];
+  windows=[scope+'index.html','https://test.example/another/'].map(url=>({url,postMessage:data=>signals.push(data)}));
+  await invoke('pushsubscriptionchange',{oldSubscription:{endpoint:'private'}});
+  assert.equal(JSON.stringify(signals),'[{"type":"kc-push-change"}]');
+  windows=[];
   const payload = { id: eventId, device, kind: 'message', group, body: 'private', url: 'https://outside.test' };
   await invoke('push', { data: { json: () => ({ ...payload, device: otherUser }) } });
   assert.equal(shown.length, 0);
   await invoke('push', { data: { json: () => payload } });
   assert.equal(shown[0].title, 'Nouveau message');
   assert.equal(shown[0].tag, eventId);
+  assert.deepEqual(Object.keys(receipt).sort(),['at','device']);
+  assert.equal(receipt.device,device);
   assert.doesNotMatch(JSON.stringify(shown[0]), /private|outside/);
 
   await invoke('notificationclick', { notification: { ...shown[0], close() {} } });
@@ -72,7 +80,7 @@ function pushFixture(t) {
   const values = new Map(), rows = new Map(), rpcCalls = [], saved = [];
   let subscription = null, bound = '', permissionRequests = 0, unsubscribed = 0, created = 0;
   let sessionOwner = user, sessionId = 'session-1', unavailable = false, locks = Promise.resolve();
-  let heldRegister, failRegister = false;
+  let heldRegister, failRegister = false, failRead = false, pendingRecovery, failRecovery = false;
   const withLock = fn => {const work=locks.then(fn);locks=work.catch(()=>{});return work;};
   let subscriptionBlocked = false, cacheFailure = false, deleteFailure = false, unsubscribeFailure = false, closeFailure = false;
   const notices = [];
@@ -114,7 +122,13 @@ function pushFixture(t) {
         const key = 'B' + 'a'.repeat(86);
         const row = rows.get(args?.p_proof);
         if (name==='web_push_public_key') return {data:key};
-        if (name==='web_push_device_state') return {data:{key,state:row?.state||'missing',id:row?.id,matches:row?.endpoint===args.p_endpoint}};
+        if (name==='web_push_device_state') return {data:{key,state:row?.state||'missing',id:row?.id,matches:row?.endpoint===args.p_endpoint,recovery_pending:!!pendingRecovery}};
+        if (name==='claim_web_push_recovery') {
+          if (failRecovery) return {error:new Error('offline')};
+          const data=pendingRecovery;
+          pendingRecovery=null;
+          return {data};
+        }
         if (name==='register_web_push') {
           if (failRegister) return {error:{code:'23505'}};
           if (heldRegister) {
@@ -135,7 +149,7 @@ function pushFixture(t) {
     },
   };
   const storage = {
-    getItem:key=>values.get(key)??null,
+    getItem:key=>{if(failRead)throw new Error('storage');return values.get(key)??null;},
     setItem:(key,value)=>values.set(key,value),
     removeItem:key=>values.delete(key),
   };
@@ -157,7 +171,8 @@ function pushFixture(t) {
       })},
     });
     Object.defineProperty(w,'localStorage',{value:storage});
-    Object.defineProperty(w.navigator,'serviceWorker',{value:{getRegistration:async()=>registration,register:async()=>({update:async()=>{}})}});
+    const worker = Object.assign(new w.EventTarget(),{controller:{}, getRegistration:async()=>registration, register:async()=>({update:async()=>{}})});
+    Object.defineProperty(w.navigator,'serviceWorker',{value:worker});
     if(withLocks)Object.defineProperty(w.navigator,'locks',{value:{request(_name,fn){return withLock(fn);}}});
     w.eval(source('js/pwa.js').replace("  const pushModule = () => import('./web-push-settings.js');",
       '  window.testLifecycle = lifecycle; const pushModule = async () => window.pushSettings;'));
@@ -178,6 +193,8 @@ function pushFixture(t) {
   }
   return {
     browserTab,db,permission,rows,rpcCalls,saved,newSubscription,withLock,
+    storageFailure(value){failRead=value;},
+    recovery(value,fail=false){pendingRecovery=value;failRecovery=fail;},
     conflictingEndpoint(value){failRegister=value;},
     holdRegistration(){
       let enter, release;
@@ -367,17 +384,119 @@ test('returning to a kept-alive page renews a browser-expired subscription witho
   f.permission.permission='granted';
   browser.open();await settle();await browser.click('enable');
   assert.equal(await browser.reconcile(),'active');
-  f.subscription.expirationTime=Date.now()-1;
   Object.defineProperty(browser.w.document,'visibilityState',{value:'visible'});
+  const before=f.rpcCalls.length;
   browser.w.document.dispatchEvent(new browser.w.Event('visibilitychange'));
   await settle();
   assert.equal(f.created,1);
-  browser.w.Date.now=()=>Date.now()+16*60*1000;
+  assert.equal(f.rpcCalls.length,before);
+  f.subscription.expirationTime=Date.now()-1;
   browser.w.document.dispatchEvent(new browser.w.Event('visibilitychange'));
   await browser.reconcile();
   assert.equal(f.created,2);
   assert.equal(f.unsubscribed,1);
   assert.equal(f.permissionRequests,0);
+});
+
+function dashboard(browser, visible=true){
+  const w=browser.w;
+  w.KinballCoach={app:{currentUser:{id:user}}};
+  w.document.body.insertAdjacentHTML('afterbegin','<div class="app"><div class="top"></div></div>');
+  Object.defineProperty(w.document,'visibilityState',{get:()=>visible?'visible':'hidden'});
+  return {
+    show(){visible=true;w.document.dispatchEvent(new w.Event('visibilitychange'));},
+    notice:()=>w.document.querySelector('#webPushNotice'),
+  };
+}
+
+test('a temporary storage error hides notifications but never unsubscribes a valid endpoint',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  browser.open();await settle();await browser.click('enable');
+  f.storageFailure(true);
+  const next=f.browserTab();
+  assert.equal(await next.reconcile(),'unknown');
+  assert.equal(f.unsubscribed,0);
+  assert.equal(f.bound,'');
+  next.open();await settle();
+  assert.match(next.status(),/Stockage du navigateur indisponible/);
+  assert.equal(next.button('enable').disabled,true);
+  f.storageFailure(false);
+  assert.equal(await next.reconcile(),'active');
+  assert.equal(f.bound,device);
+  assert.equal(f.registrations(),1);
+});
+
+test('subscription change reconciles the browser endpoint without prompting or re-enabling opt-outs',async t=>{
+  const f=pushFixture(t), browser=f.browserTab();
+  browser.open();await settle();await browser.click('enable');await browser.reconcile();
+  const worker=browser.w.navigator.serviceWorker;
+  const signal=()=>worker.dispatchEvent(new browser.w.MessageEvent('message',{
+    data:{type:'kc-push-change'},source:worker.controller}));
+  const sub=f.newSubscription();
+  signal();await browser.reconcile();
+  assert.equal(f.rows.get(browser.local().proof).endpoint,sub.endpoint);
+  assert.equal(f.unsubscribed,0);
+  assert.equal(f.registrations(),2);
+  await browser.click('disable');
+  signal();await browser.reconcile();
+  assert.equal(f.registrations(),2);
+  assert.equal(f.permissionRequests,1);
+});
+
+test('blocked permission prompts for action on the dashboard, recovery and logout clear notices',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), app=dashboard(browser);
+  browser.open();await settle();await browser.click('enable');
+  f.permission.permission='denied';
+  assert.equal(await browser.reconcile(),'blocked');
+  assert.ok(app.notice().querySelector('[data-open-web-push]'));
+  f.permission.permission='granted';
+  app.show();await browser.reconcile();
+  assert.equal(app.notice(),null);
+  f.permission.permission='denied';
+  app.show();await browser.reconcile();
+  assert.ok(app.notice());
+  browser.reconcile(null);
+  assert.equal(app.notice(),null);
+});
+
+test('an expired device claims a single aggregate after rebind on a visible dashboard only',async t=>{
+  const f=pushFixture(t), first=f.browserTab();
+  first.open();await settle();await first.click('enable');
+  const proof=first.local().proof;
+  f.rows.get(proof).state='expired';
+  f.recovery({videos:8,messages:1,annotations:2,training:1,extra:'private'});
+  const next=f.browserTab(), app=dashboard(next,false);
+  next.w.Date.now=()=>Date.now()+60000;
+  assert.equal(await next.reconcile(),'active');
+  const claims=()=>f.rpcCalls.filter(x=>x.name==='claim_web_push_recovery');
+  assert.equal(claims().length,0);
+  app.show();await next.reconcile();
+  assert.equal(claims().length,1);
+  assert.equal(claims()[0].args.p_proof,proof);
+  assert.match(app.notice().textContent,/8 nouvelles vidéos, 2 analyses ou annotations, 1 nouveau message, 1 collecte ouverte/);
+  assert.doesNotMatch(app.notice().textContent,/private/);
+  app.notice().querySelector('button').click();
+  app.show();await next.reconcile();
+  assert.equal(app.notice(),null);
+  assert.equal(claims().length,1);
+  assert.equal(f.created,2);
+});
+
+test('a recovery failure preserves the active binding and retries on reconnect',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), app=dashboard(browser);
+  browser.open();await settle();await browser.click('enable');
+  browser.w.Date.now=()=>Date.now()+60000;
+  f.recovery({videos:8},true);
+  assert.equal(await browser.reconcile(),'active');
+  assert.equal(f.bound,device);
+  assert.equal(app.notice(),null);
+  f.recovery({videos:8});
+  browser.w.dispatchEvent(new browser.w.Event('online'));await browser.reconcile();
+  assert.match(app.notice().textContent,/8 nouvelles vidéos/);
+  assert.equal(f.registrations(),1);
+  assert.equal(JSON.stringify(browser.w.testLifecycle.diagnostics(user)).includes('https:'),false);
+  await browser.click('disable');
+  assert.equal(app.notice(),null);
 });
 
 test('failed cache invalidation blocks logout even when unsubscribe succeeds',async t=>{

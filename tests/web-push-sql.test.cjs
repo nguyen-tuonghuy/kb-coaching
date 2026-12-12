@@ -23,6 +23,8 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
     create table coaching_group_players(group_id uuid,player_id uuid,active boolean);
     create table coaching_player_accounts(group_id uuid,player_id uuid,user_id uuid);
     create table coaching_player_videos(id uuid,group_id uuid,player_id uuid,status text,uploaded_by uuid,reviewed_by uuid);
+    create table coaching_player_video_reads(video_id uuid,user_id uuid,seen_at timestamptz);
+    create table training_player_declarations(session_id uuid,occurrence_id uuid,player_id uuid);
     create table coaching_player_video_notes(id uuid,group_id uuid,video_id uuid,author_user_id uuid);
     create table coaching_player_message_history(id uuid,group_id uuid,player_id uuid,created_by uuid,sender_role text);
     create table coaching_player_message_reads(message_id uuid,user_id uuid,viewer_role text);
@@ -62,6 +64,8 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   await db.query(`insert into private.web_push_devices(id,user_id,proof,endpoint,p256dh,auth_key,disabled_at)
     values ($1,$2,$3,$4,$5,$6,now())`,[uuid(76),player,uuid(36),endpoint(6),key,auth]);
   await db.exec(migration('20261202112204_web_push_device_lifecycle.sql'));
+
+  await db.exec(migration('20261212103000_web_push_recovery.sql'));
 
   async function as(user, role = 'authenticated') {
     await db.exec('reset role');
@@ -247,6 +251,133 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   await finish(temporary,'retry',403);
   await as(coach);
   assert.equal((await status(uuid(35))).state,'active');
+
+  const summary = async n => (await db.query('select public.claim_web_push_recovery($1) as value',
+    [uuid(30+n)])).rows[0].value;
+  const empty = {videos:0,annotations:0,messages:0,training:0};
+  const upload = (...ids) => capture(player,ids.map(n =>
+    `insert into coaching_player_videos values ('${uuid(n)}','${group}','${athlete}','new','${player}',null);`
+  ).join('\n'));
+  await t.test('recover three expired and five missed videos once, only on the repaired account', async () => {
+    await capture(coach, 'update private.web_push_deliveries set done=true where not done');
+    await upload(101,102,103);
+    const failed = await claim();
+    assert.equal(failed.length,3);
+    await finish(failed,'expired',410);
+    await upload(104,105,106,107,108);
+    assert.deepEqual(await claim(),[]);
+    await as(null,'postgres');
+    assert.deepEqual((await db.query(`select last_outcome,attempts,last_provider_status,count(*)::int as n
+      from private.web_push_deliveries q join private.web_push_events e on e.id=q.event_id
+      where e.source_id between $1 and $2 group by 1,2,3 order by 1`,[uuid(101),uuid(108)])).rows,[
+      {last_outcome:'expired',attempts:1,last_provider_status:410,n:3},
+      {last_outcome:'missed',attempts:0,last_provider_status:null,n:5}
+    ]);
+    await as(null,'anon');
+    await assert.rejects(summary(5),/permission denied/);
+    await as(coach);
+    assert.deepEqual(await summary(5),empty);
+    assert.equal((await status(uuid(35))).recovery_pending,true);
+    await register(coach,5,endpoint(115));
+    await as(outsider);
+    assert.deepEqual(await summary(5),empty);
+    await as(coach);
+    assert.deepEqual(await summary(5),{...empty,videos:8});
+    assert.equal((await status(uuid(35))).recovery_pending,false);
+    assert.deepEqual(await summary(5),empty);
+  });
+
+  await t.test('wait for outstanding jobs and avoid accepted or recovered events on another device', async () => {
+    await as(coach);
+    const alternate=(await register(coach,10)).rows[0].id;
+    await upload(110,111);
+    const batch=await claim();
+    assert.equal(batch.length,4);
+    await finish(batch.filter(j=>j.device===coachDevice),'expired',404);
+    await as(coach);
+    await register(coach,5,endpoint(116));
+    assert.deepEqual(await summary(5),empty);
+    assert.equal((await status(uuid(35))).recovery_pending,true);
+    await as(null,'service_role');
+    const others=batch.filter(j=>j.device===alternate);
+    await finish([others[0]],'sent');
+    await finish([others[1]],'expired',410);
+    await as(coach);
+    await register(coach,10,endpoint(117));
+    assert.deepEqual(await summary(5),{...empty,videos:1});
+    assert.deepEqual(await summary(10),empty);
+    await db.query('select public.disable_web_push($1)',[uuid(40)]);
+  });
+
+  await t.test('recheck reads, age, category, membership and revocation before recovery', async () => {
+    await upload(120,121,122);
+    await finish(await claim(),'expired',410);
+    await capture(player,`
+      insert into coaching_player_video_reads values ('${uuid(120)}','${coach}',now());
+      update private.web_push_events set created_at=now()-interval '49 hours' where source_id='${uuid(121)}';
+      insert into coaching_player_message_history values
+        ('${uuid(123)}','${group}','${athlete}','${player}','player'),
+        ('${uuid(124)}','${group}','${athlete}','${player}','player');`);
+    assert.deepEqual(await claim(),[]);
+    await capture(coach,`insert into coaching_player_message_reads values ('${uuid(123)}','${coach}','coach');`);
+    await as(coach);
+    await register(coach,5,endpoint(118));
+    assert.deepEqual(await summary(5),{...empty,videos:1,messages:1});
+
+    await upload(125);
+    await finish(await claim(),'expired',410);
+    await as(coach);
+    await register(coach,5,endpoint(119));
+    await db.query('insert into public.web_push_preferences(user_id,videos) values ($1,false)',[coach]);
+    assert.deepEqual(await summary(5),empty);
+    await db.query('update public.web_push_preferences set videos=true where user_id=$1',[coach]);
+    assert.deepEqual(await summary(5),empty);
+
+    await upload(126);
+    await finish(await claim(),'expired',410);
+    await capture(coach,`delete from coaching_group_coaches where user_id='${coach}'`);
+    await as(coach);
+    await register(coach,5,endpoint(120));
+    assert.deepEqual(await summary(5),empty);
+    await capture(coach,`insert into coaching_group_coaches values ('${group}','${coach}');`);
+    await upload(127);
+    await finish(await claim(),'expired',410);
+    await as(coach);
+    await db.query('select public.disable_web_push($1)',[uuid(35)]);
+    assert.deepEqual(await summary(5),empty);
+    await register(coach,11);
+    assert.deepEqual(await summary(11),empty);
+  });
+
+  await t.test('recover only unread notes and open collections still requiring input', async () => {
+    await as(player);
+    await register(player,12);
+    await capture(coach,`insert into coaching_player_video_notes values
+      ('${uuid(130)}','${group}','${uuid(60)}','${coach}');`);
+    const notes=await claim();
+    assert.deepEqual(notes.map(j=>j.kind),['annotation']);
+    await finish(notes,'expired',404);
+    await capture(player,`
+      update private.web_push_events set created_at=now()-interval '2 minutes' where source_id='${uuid(130)}';
+      insert into coaching_player_video_reads values ('${uuid(60)}','${player}',now()-interval '1 minute');`);
+    await capture(coach,`insert into coaching_player_video_notes values
+      ('${uuid(131)}','${group}','${uuid(60)}','${coach}');`);
+    for(const n of [132,133,134]){
+      await capture(coach,`
+        insert into training_exercise_occurrences values ('${session}','${uuid(n)}','${exercise}',true,true);
+        insert into training_session_exercises values ('${session}','${uuid(n)}','${exercise}');`);
+      await as(coach);
+      await db.query('select public.open_training_player_collection($1,$2)', [session,uuid(n)]);
+    }
+    assert.deepEqual(await claim(),[]);
+    await capture(coach,`
+      update training_player_collections set state='closed' where occurrence_id='${uuid(132)}';
+      insert into training_player_declarations values ('${session}','${uuid(133)}','${athlete}');`);
+    await as(player);
+    await register(player,12,endpoint(135));
+    assert.deepEqual(await summary(12),{...empty,annotations:1,training:1});
+    await db.query('select public.disable_web_push($1)',[uuid(42)]);
+  });
 
   await capture(coach, `
     update private.web_push_deliveries set done=true where not done;
