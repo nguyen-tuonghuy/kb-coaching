@@ -1,5 +1,7 @@
 # Notifications push Web
 
+Pour une installation déjà équipée du correctif de cycle de vie, suivre la [procédure de rattrapage](#rattrapage-après-expiration).
+
 ## Audit et architecture
 
 La PWA utilise le manifest et le service worker de la racine. Le worker s’active immédiatement et supprime les anciens caches Kinball Coach. Il n’intercepte pas les requêtes. Les deux nouveaux événements `push` et `notificationclick` s’ajoutent à ce fonctionnement. Un petit cache dédié contient uniquement l’identifiant opaque de l’abonnement actif sur l’appareil.
@@ -157,7 +159,7 @@ Ajoute la préférence RLS et son contrôle de formulaire, puis rattache un type
 
 L’intention est conservée localement pour chaque compte et appareil. Un appareil déjà enregistré avec l’ancien frontend vaut consentement initial. Après perte de toutes les preuves locales, l’utilisateur doit activer à nouveau depuis les paramètres. L’application ne demande jamais la permission système au démarrage.
 
-La vérification s’exécute après authentification, en arrière-plan. Elle est dédupliquée par page et entre ouvertures rapprochées grâce au verrou partagé par les onglets et à un résultat valide pendant 45 secondes. Elle compare la permission, l’abonnement navigateur, la preuve locale, l’état Supabase et l’identifiant lu par le service worker. Un résultat réseau indéterminé conserve le consentement et l’abonnement. Un retour en ligne peut relancer une vérification en échec. Une page gardée en mémoire revérifie son abonnement à son retour au premier plan si le dernier contrôle remonte à au moins quinze minutes. Les verrous partagés entre les onglets et le service worker sécurisent l’activation, l’affichage et la déconnexion. Les paramètres signalent quand le navigateur ne les fournit pas. Le retrait d’un abonnement existant reste possible.
+La vérification s’exécute après authentification, en arrière-plan. Elle est dédupliquée par page et entre ouvertures rapprochées grâce au verrou partagé par les onglets et à un résultat valide pendant 45 secondes. Elle compare la permission, l’abonnement navigateur, la preuve locale, l’état Supabase et l’identifiant lu par le service worker. Un résultat réseau indéterminé conserve le consentement et l’abonnement. Un retour en ligne peut relancer une vérification en échec. Une page gardée en mémoire revérifie son abonnement à son retour au premier plan en réutilisant le contrôle récent si la liaison est inchangée. Les verrous partagés entre les onglets et le service worker sécurisent l’activation, l’affichage et la déconnexion. Les paramètres signalent quand le navigateur ne les fournit pas. Le retrait d’un abonnement existant reste possible.
 
 Une déconnexion explicite révoque la liaison locale et met le consentement en pause pour la session en cours. Une session authentifiée ultérieure du même compte peut le reprendre. Une perte de session au démarrage, une fermeture d’onglet ou un renouvellement de jeton ne suppriment pas l’abonnement. Lors d’un changement de compte, l’ancienne liaison est retirée et seul le consentement du nouveau compte est pris en compte. Un ancien onglet doit toujours vérifier le compte en cours avant de lancer sa déconnexion.
 
@@ -190,3 +192,45 @@ order by at desc;
 3. Sur un Android de recette, activer les notifications dans Kinball Coach et recevoir le test. Fermer puis rouvrir l’application, y compris après un passage hors ligne et une mise à jour du site. Vérifier l’état actif sans nouvelle demande système. Reproduire sur **des abonnements de recette isolés** une ligne active manquante, un endpoint invalidé puis purgé et un ancien appareil désactivé sans motif. Vérifier respectivement la réutilisation, le renouvellement et la demande de confirmation. Déclencher le test manuellement et contrôler la réception effective.
 4. Tester un dépôt vidéo et une annotation, un message et une collecte. Désactiver volontairement, rouvrir et confirmer l’absence de réparation. Réactiver, puis vérifier qu’une déconnexion explicite et un changement de compte bloquent la réception de l’ancien compte. Revenir au compte pilote et vérifier la reprise après une nouvelle connexion. Avec deux onglets, tester la déconnexion depuis l’ancien compte après avoir changé de compte dans le second onglet. Simuler une coupure réseau pendant la désactivation, puis rouvrir l’application et vérifier la reprise du nettoyage sans réactivation.
 5. Pour suspendre les envois, utiliser le coupe-circuit existant. Si le frontend ou la fonction doivent être rétablis, conserver la migration additive et les diagnostics pour l’analyse de l’incident.
+
+## Rattrapage après expiration
+
+Un refus 404 ou 410 invalide la destination utilisée. Il ne date pas la perte de validité et n’indique pas qui l’a provoquée. Le [standard Push](https://www.w3.org/TR/push-api/#subscription-refreshes) prévoit un renouvellement par le navigateur ou le fournisseur. Le [signal de changement](https://developer.mozilla.org/en-US/docs/Web/API/ServiceWorkerGlobalScope/pushsubscriptionchange_event) dépend du navigateur. Le worker avertit les pages ouvertes dans son périmètre, sans transporter de clé ou de session. Sans page authentifiée, attendre la prochaine ouverture. Les contrôles au premier plan, au retour en ligne et lors d’un changement de permission complètent ce signal. Aucun réveil périodique du navigateur.
+
+### Règles et coût
+
+Après application de `20261212103000_web_push_recovery.sql`, la file conserve la dernière issue de chaque livraison pendant la durée de rétention existante de sept jours. Une destination expirée encore connue reçoit une ligne clôturée par événement admissible, sans tentative réseau. Les anciens enregistrements sans issue documentée restent exclus. Une panne réseau transitoire suit les réessais habituels.
+
+Les livraisons sont liées à leur appareil. La purge au septième jour de désactivation supprime aussi les lignes de cet appareil, même si certaines ont moins de 48 heures. Ce choix évite de prolonger la conservation des données d’abonnement.
+
+Une fenêtre de 48 heures couvre une réouverture le lendemain et limite les rappels tardifs. Sur une page visible, après rétablissement, le compte reçoit un seul bandeau regroupant les événements admissibles. Les droits, les préférences et les lectures sont revérifiés. Les collectes closes ou déjà renseignées sont exclues. Une acceptation par un autre appareil du même compte écarte le rappel. Si un autre appareil traite encore une livraison concernée, la base diffère le bilan entier. Le navigateur limite les nouvelles tentatives sur la page visible. Un prochain retour au premier plan peut reprendre le contrôle. Une révocation volontaire ne déclenche aucun renouvellement automatique.
+
+La réservation du récapitulatif est atomique par compte. Une réponse perdue après validation SQL ou une fermeture avant rendu peut faire manquer le bandeau. Les vidéos et messages restent accessibles dans l’application. Le bandeau ne marque aucun contenu comme lu.
+
+Aucun nouveau cron, service payant ou envoi Edge. Un index partiel accélère la détection. Le contrôle existant renvoie un booléen supplémentaire. La récupération utilise une RPC authentifiée qui renvoie quatre compteurs ou un signal de report. Lors du premier contrôle des abonnements existants, une inscription idempotente permet de confirmer les clés. Une empreinte locale permet ensuite de repérer une rotation des clés à URL constante. Les contrôles au retour sur la page peuvent augmenter le nombre de lectures par rapport au délai antérieur de quinze minutes. Mesurer les appels et le volume sur le pilote avant extrapolation.
+
+### Diagnostic
+
+Dans **Profil → Notifications → Diagnostic de cet appareil**, comparer l’heure du dernier affichage accepté par le navigateur et les événements locaux. Ces indices restent propres au navigateur. L’acceptation par le fournisseur et la résolution de `showNotification` ne prouvent ni la visibilité effective sur écran verrouillé ni la lecture.
+
+La requête administrative suivante distingue les tentatives, les réponses et le traitement des rappels sans extraire de données d’abonnement. Remplacer le paramètre par l’identifiant du compte de recette.
+
+```sql
+select e.created_at, e.kind, q.attempts, q.done, q.last_outcome,
+       q.last_provider_status, q.last_result_at, q.recovery_checked_at
+from private.web_push_deliveries q
+join private.web_push_events e on e.id=q.event_id
+join private.web_push_devices d on d.id=q.device_id
+where d.user_id='<UUID-du-compte-pilote>'
+order by e.created_at desc limit 50;
+```
+
+`accepted` indique l’acceptation par le fournisseur, `expired` son refus définitif et `missed` une destination déjà expirée. `retry` décrit la dernière réponse même si les tentatives sont épuisées. `skip` indique un envoi écarté. Une date de contrôle du rattrapage indique une évaluation, y compris si les règles ont exclu le contenu.
+
+### Recette isolée et publication
+
+1. Vérifier la migration de cycle de vie existante par son schéma et ses fonctions. Ne pas rejouer une migration déjà installée sous un autre numéro. Sauvegarder les définitions de `public.claim_web_push()`, `public.finish_web_push(jsonb)` et `public.web_push_device_state(uuid,text)`, ainsi que la version du site.
+2. En recette isolée, appliquer uniquement la nouvelle migration transactionnelle. Contrôler que seul le rôle applicatif authentifié peut invoquer la nouvelle RPC parmi les rôles clients. Publier le site et le worker de recette sur une origine distincte avec une base fictive. Conserver les clés VAPID de cet environnement et la fonction Edge existante.
+3. Sur Android, ouvrir la PWA, activer les alertes et vérifier le test à l’écran. Fermer la PWA. Avec un fournisseur simulé en recette, retourner 410 sur les trois premiers dépôts puis enregistrer cinq autres vidéos. Rouvrir dans les 48 heures et vérifier le bilan de huit vidéos, puis son absence au second démarrage. Contrôler une nouvelle réception réelle sur l’appareil pilote. Répéter avec un second appareil, une lecture préalable et une désactivation volontaire.
+4. Après validation explicite, appliquer la migration en production avant de fusionner le frontend. Vérifier les droits, la version du worker actif, la file, les erreurs et la réception sur un compte pilote autorisé. Aucun envoi collectif de test.
+5. Pour revenir en arrière, rétablir la version précédente du site et du worker. Dans une transaction, restaurer les trois définitions sauvegardées avec `CREATE OR REPLACE`, puis retirer `public.claim_web_push_recovery(uuid)`. Conserver les colonnes additives, les abonnements et les journaux. Contrôler le traitement normal des nouvelles livraisons. Ne pas réinitialiser les clés.

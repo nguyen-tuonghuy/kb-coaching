@@ -2,10 +2,8 @@
   const scope = new URL('.', location.href);
   const storageKey = 'kc-web-push-device:' + scope.pathname;
   const bindingCache = 'kc-device-binding-v1';
-  const read = key => {
-    try { return JSON.parse(localStorage.getItem(key)); }
-    catch { return null; }
-  };
+  // Only an absent entry means "missing". A read error must never cause unsubscribe().
+  const read = key => JSON.parse(localStorage.getItem(key));
   const write = (key, value) => {
     if (value === null) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(value));
@@ -41,7 +39,56 @@
   };
 
   let generation = 0;
-  let observedAccount, observation, checked = false, lastCheck = 0;
+  let observedAccount, observation, checked = false, refreshQueued = false;
+
+  const clearNotice = () => document.getElementById('webPushNotice')?.remove();
+  function clearAccountUI() {
+    clearNotice();
+    const dialog = document.querySelector('#webPushDialog');
+    dialog?.querySelector('[data-push-log]')?.remove();
+    if (dialog?.open) dialog.close();
+  }
+  function notice(owner, text, warning) {
+    const header = document.querySelector('.app > .top');
+    if (!header || window.KinballCoach?.app?.currentUser?.id !== owner) return;
+    clearNotice();
+    const panel = document.createElement('div');
+    panel.id = 'webPushNotice';
+    panel.className = warning ? 'successNotice warning' : 'successNotice';
+    const message = document.createElement('p');
+    message.setAttribute('role','status');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'ghost';
+    button.textContent = warning ? 'Réglages des notifications' : 'Fermer';
+    if (warning) button.dataset.openWebPush = '';
+    else button.onclick = clearNotice;
+    panel.append(message, button);
+    header.after(panel);
+    message.textContent = text;
+  }
+  function showState(owner, state) {
+    if (window.KinballCoach?.app?.currentUser?.id !== owner) return;
+    if (['blocked','repair','conflict','confirmation','noLock','cleanup','unavailable'].includes(state)) {
+      notice(owner, state === 'cleanup' ? 'Désactivation des notifications à terminer.' :
+        'Les notifications de cet appareil nécessitent ton attention.', true);
+    } else if (state === 'disabled' || (state === 'active' && document.querySelector('#webPushNotice.warning'))) {
+      clearNotice();
+    }
+  }
+  // Bounded local diagnostic trail. Never store subscription data or message contents.
+  const historyKey = owner => intentKey(owner) + ':diagnostics';
+  function diagnostics(owner) {
+    try { return (read(historyKey(owner)) || []).filter(item => item.at > Date.now()-30*86400000); }
+    catch { return []; }
+  }
+  function trace(owner, reason) {
+    try {
+      const history = diagnostics(owner);
+      if (history[0]?.reason === reason && history[0].at > Date.now()-600000) return;
+      write(historyKey(owner), [{at:Date.now(),reason}, ...history.slice(0,11)]);
+    } catch { /* Diagnostics cannot block repairs. */ }
+  }
 
   const revocationKey = owner => intentKey(owner) + ':revoke';
   const pendingRevocation = owner => read(revocationKey(owner));
@@ -116,13 +163,19 @@
     return data.session;
   }
 
-  const lifecycle = { storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor,
+  const lifecycle = { storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor, trace, diagnostics, notice, showState,
     getBinding, binding, retireDisplay, deviceLock, removeDevice, pendingCleanup, flushRevocation, generation: () => generation };
   const pushModule = () => import('./web-push-settings.js');
 
   function observe(owner, db) {
     // An empty session can be temporary. Explicit sign-out goes through disconnect.
     if (!owner) {
+      if (observedAccount) {
+        try {
+          if (storedDevice()?.owner === observedAccount.owner) trace(observedAccount.owner,'Session momentanément absente');
+        } catch { /* Storage may also be temporarily unavailable. */ }
+      }
+      clearAccountUI();
       generation++;
       observedAccount = null;
       observation = null;
@@ -131,6 +184,7 @@
     }
     if (!db) return;
     if (observedAccount?.owner !== owner) {
+      if (observedAccount) clearAccountUI();
       generation++;
       observedAccount = {owner, db};
       checked = false;
@@ -138,20 +192,26 @@
     }
     if (checked || observation) return observation;
     const captured = generation;
-    lastCheck = Date.now();
     const work = deviceLock(async () => {
       if (generation !== captured) return;
-      const current = storedDevice();
+      let current;
+      try { current = storedDevice(); }
+      catch {
+        // Cannot establish the owner. Block display, keep the subscription and proof.
+        await retireDisplay(await navigator.serviceWorker?.getRegistration());
+        return 'unknown';
+      }
       if (current && current.owner !== owner) {
         await sessionFor(db, owner);
         if (generation !== captured) return;
         rememberIntent(current.owner, intent(current.owner));
+        trace(current.owner,'Changement de compte');
         const removed = await removeDevice(null,current.owner);
         if (!removed.safe || storedDevice()) return 'cleanup';
       }
       if (generation !== captured) return;
       // Clearing site storage can leave a worker binding behind. Never adopt it.
-      if (!storedDevice() && typeof caches !== 'undefined' && await getBinding().catch(() => true)) {
+      if (!storedDevice() && typeof caches !== 'undefined' && await getBinding()) {
         await sessionFor(db, owner);
         if (generation !== captured) return;
         if (!(await removeDevice(null)).done) return 'cleanup';
@@ -170,7 +230,10 @@
       const result = await (await pushModule()).reconcileDevice(db, owner, lifecycle);
       return result;
     }).then(state => {
-      if (generation === captured) checked = state !== 'unknown' && state !== 'preparing' && state !== 'cleanup';
+      if (generation === captured) {
+        checked = state !== 'unknown' && state !== 'preparing' && state !== 'cleanup';
+        showState(owner,state);
+      }
       return state;
     }).catch(() => 'unknown').finally(() => {
       if (observation === work) observation = null;
@@ -189,7 +252,9 @@
           if (error || !owner || (session && session.user?.id !== owner) ||
               (device && device.owner !== owner)) return false;
           generation++;
+          clearAccountUI();
           checked = false;
+          if (device) trace(owner,'Déconnexion volontaire');
           if (session) rememberIntent(owner,{...intent(owner),paused:marker(session)});
           return (await removeDevice(session ? db : null,owner)).safe;
         });
@@ -219,13 +284,28 @@
   const retryObservation = () => {
     if (observedAccount && !checked) observe(observedAccount.owner, observedAccount.db);
   };
-  window.addEventListener('online', retryObservation);
-  document.addEventListener('visibilitychange', () => {
-    if (!observedAccount || observation || document.visibilityState !== 'visible' ||
-        Date.now() - lastCheck < 15 * 60 * 1000) return;
+  const refresh = () => {
+    if (!observedAccount) return;
+    if (observation) {
+      if (!refreshQueued) {
+        refreshQueued = true;
+        observation.then(() => { refreshQueued = false; refresh(); });
+      }
+      return;
+    }
     checked = false;
     retryObservation();
+  };
+  window.addEventListener('online', refresh);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') refresh();
   });
+  navigator.serviceWorker?.addEventListener?.('message', event => {
+    if (event.data?.type === 'kc-push-change' && event.source && event.source === navigator.serviceWorker.controller) refresh();
+  });
+  navigator.permissions?.query?.({name:'notifications'}).then(status => {
+    status.addEventListener('change', refresh);
+  }).catch(() => {}); // Not supported everywhere. Foreground checks remain active.
   document.addEventListener('click', async event => {
     const opener = event.target.closest?.('[data-open-web-push]');
     const app = window.KinballCoach?.app;

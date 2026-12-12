@@ -1,4 +1,4 @@
-const VERSION = 'kinball-coach-pwa-v3';
+const VERSION = 'kinball-coach-pwa-v4';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -20,6 +20,16 @@ self.addEventListener('activate', event => {
 // La PWA reste installable, mais le chargement de l'application reste network-first.
 
 const PUSH_CACHE = 'kc-device-binding-v1';
+// An authenticated page owns consent and the Supabase session. When none is
+// open, its next startup compares the live subscription to the stored one.
+self.addEventListener('pushsubscriptionchange', event => {
+  event.waitUntil((async () => {
+    const windows = await clients.matchAll({ type: 'window' });
+    for (const client of windows) {
+      if (client.url.startsWith(self.registration.scope)) client.postMessage({type:'kc-push-change'});
+    }
+  })());
+});
 const WEB_PUSH_UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const PUSH_COPY = {
   video: ['Nouvelle vidéo disponible', 'Retrouve ta vidéo dans Kinball Coach.'],
@@ -80,6 +90,12 @@ self.addEventListener('push', event => {
       tag: payload.id,
       data: { device: payload.device, kind: payload.kind, group: payload.group, player: payload.player, staff: payload.staff === true },
     });
+    // Resolution confirms the browser API call, not that anyone saw the alert.
+    try {
+      const cache = await caches.open(PUSH_CACHE);
+      await cache.put(new URL('__push-last-show', self.registration.scope),
+        new Response(JSON.stringify({device:payload.device, at:Date.now()})));
+    } catch { /* Optional local diagnostic. */ }
   }));
 });
 
