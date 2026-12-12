@@ -12,6 +12,10 @@ function json(data: unknown, status=200){
   return new Response(JSON.stringify(data), {status, headers:cors});
 }
 
+function uuid(value:unknown){
+  return typeof value==="string"&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value);
+}
+
 async function hmacSha256Hex(secret:string,message:string){
   const enc=new TextEncoder();
   const key=await crypto.subtle.importKey(
@@ -39,13 +43,12 @@ async function googleToken(){
   return data.access_token as string;
 }
 async function driveListChildren(token:string,folderId:string){
-  const q=encodeURIComponent("'" + folderId.replaceAll("'","\\'") + "' in parents and trashed=false");
   let pageToken="";
   const out:any[]=[];
   do{
     const url=new URL("https://www.googleapis.com/drive/v3/files");
     url.searchParams.set("q","'" + folderId.replaceAll("'","\\'") + "' in parents and trashed=false");
-    url.searchParams.set("fields","nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime)");
+    url.searchParams.set("fields","nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,appProperties)");
     url.searchParams.set("pageSize","1000");
     if(pageToken)url.searchParams.set("pageToken",pageToken);
     const r=await fetch(url,{headers:{Authorization:"Bearer "+token}});
@@ -66,13 +69,21 @@ async function driveListVideosRecursive(token:string,rootId:string){
     const children=await driveListChildren(token,id);
     for(const f of children){
       if(f.mimeType==="application/vnd.google-apps.folder")queue.push(f.id);
-      else if(String(f.mimeType||"").startsWith("video/"))videos.push(f);
+      else if(String(f.mimeType||"").startsWith("video/")){
+        // A coach deposit requires signed finalization. For players leave a
+        // five-minute window for finalize before manual sync can import an
+        // interrupted upload, with no change to legacy Drive files.
+        if(f.appProperties?.kcCoachUpload)continue;
+        if(f.appProperties?.kcPlayerUpload&&Date.parse(f.createdTime)>Date.now()-5*60*1000)continue;
+        videos.push(f);
+      }
     }
   }
   return videos;
 }
 Deno.serve(async (req:Request)=>{
   if(req.method==="OPTIONS")return new Response("ok",{headers:cors});
+  if(req.method!=="POST")return json({error:"Méthode non autorisée"},405);
   try{
     const auth=req.headers.get("Authorization")||"";
     if(!auth) return json({error:"Connexion requise"},401);
@@ -86,72 +97,114 @@ Deno.serve(async (req:Request)=>{
     const payload=await req.json();
     const action=payload?.action;
 
-    if(action==="init_upload"){
+    if(action==="init_upload"||action==="finalize_upload"){
       const groupId=payload.group_id;
-      const name=String(payload.file_name||"").trim();
+      // Old player clients omit player_id. An explicit target always requires
+      // staff access, even if the caller also has a player account.
+      const playerId=payload.player_id??null;
+      const coachUpload=playerId!==null;
+      const name=typeof payload.file_name==="string"?payload.file_name.trim():"";
       const mime=String(payload.mime_type||"application/octet-stream");
-      const size=Number(payload.size_bytes||0);
-      if(!groupId||!name||!size) return json({error:"Fichier invalide"},400);
-      const {data:cfg,error:cfgErr}=await userDb.rpc("get_player_video_config",{p_group_id:groupId,p_player_id:null});
-      if(cfgErr)throw cfgErr;
-      const row=cfg?.[0];
-      if(!row?.drive_folder_id) throw new Error("Dossier Drive du joueur non configuré.");
+      const size=Number(payload.size_bytes);
+      const isInit=action==="init_upload";
+      if(!uuid(groupId)||!name||!Number.isSafeInteger(size)||size<=0||
+        (coachUpload&&(!uuid(playerId)||!/^video\/[a-z\d.+_-]+$/i.test(mime)))||
+        (!coachUpload&&payload.upload_id!=null)){
+        return json({error:"Fichier ou destination invalide."},400);
+      }
+      const uploadId=isInit?crypto.randomUUID():payload.upload_id;
+      if(coachUpload&&!uuid(uploadId))return json({error:"Identifiant d’envoi invalide."},400);
+
+      async function destination(){
+        if(coachUpload){
+          const [coach,active]=await Promise.all([
+            admin.from("coaching_group_coaches").select("group_id")
+              .eq("group_id",groupId).eq("user_id",user!.id).maybeSingle(),
+            admin.from("coaching_group_players").select("player_id")
+              .eq("group_id",groupId).eq("player_id",playerId).eq("active",true).maybeSingle()
+          ]);
+          if(coach.error||active.error)throw new Error("Vérification du groupe impossible.");
+          if(!coach.data||!active.data)return null;
+        }
+        const {data:cfg,error}=await userDb.rpc("get_player_video_config",{p_group_id:groupId,p_player_id:playerId});
+        const row=cfg?.[0];
+        if(error||!row?.player_id||(coachUpload&&row.player_id!==playerId))return null;
+        return row;
+      }
+
+      const row=await destination();
+      if(!row)return json({error:"Accès au dépôt refusé."},403);
+      if(!row.drive_folder_id)return json({error:"Dossier Drive du joueur non configuré."},409);
+
+      // Store only a domain-separated MAC in private Drive app metadata.
+      // No player, account or group identifier is written to appProperties.
+      let marker="";
+      if(coachUpload){
+        const secret=Deno.env.get("KINBALL_WORKER_SECRET");
+        if(!secret)return json({error:"Service vidéo indisponible."},503);
+        marker=await hmacSha256Hex(secret,JSON.stringify([
+          "kc-coach-upload-v1",uploadId,user.id,groupId,playerId,row.drive_folder_id,name,mime,size
+        ]));
+      }
       const token=await googleToken();
-      const url="https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink";
-      const r=await fetch(url,{
-        method:"POST",
-        headers:{
-          Authorization:"Bearer "+token,
-          "Content-Type":"application/json; charset=UTF-8",
-          "X-Upload-Content-Type":mime,
-          "X-Upload-Content-Length":String(size)
-        },
-        body:JSON.stringify({name,parents:[row.drive_folder_id]})
-      });
-      if(!r.ok)throw new Error("Impossible d'initialiser l'envoi vers Drive.");
-      const uploadUrl=r.headers.get("Location");
-      if(!uploadUrl)throw new Error("URL d'envoi Drive absente.");
-      return json({upload_url:uploadUrl,player_id:row.player_id});
-    }
+      if(isInit){
+        const url="https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,webViewLink";
+        const r=await fetch(url,{
+          method:"POST",
+          headers:{
+            Authorization:"Bearer "+token,
+            "Content-Type":"application/json; charset=UTF-8",
+            "X-Upload-Content-Type":mime,
+            "X-Upload-Content-Length":String(size)
+          },
+          body:JSON.stringify({name,parents:[row.drive_folder_id],
+            ...(coachUpload?{mimeType:mime,appProperties:{kcCoachUpload:marker}}:{appProperties:{kcPlayerUpload:"1"}})})
+        });
+        if(!r.ok)throw new Error("Impossible d'initialiser l'envoi vers Drive.");
+        const uploadUrl=r.headers.get("Location");
+        if(!uploadUrl)throw new Error("URL d'envoi Drive absente.");
+        return json({upload_url:uploadUrl,player_id:row.player_id,...(coachUpload?{upload_id:uploadId}:{})});
+      }
 
-    if(action==="finalize_upload"){
-      const groupId=payload.group_id;
-      const name=String(payload.file_name||"").trim();
-      const mime=String(payload.mime_type||"application/octet-stream");
-      const size=Number(payload.size_bytes||0);
-      const title=String(payload.title||"").trim();
-      const comment=String(payload.comment||"").trim();
-      if(!groupId||!name||!size) return json({error:"Paramètres manquants"},400);
-
-      const {data:cfg,error:cfgErr}=await userDb.rpc("get_player_video_config",{p_group_id:groupId,p_player_id:null});
-      if(cfgErr)throw cfgErr;
-      const row=cfg?.[0];
-      if(!row?.drive_folder_id) throw new Error("Dossier Drive du joueur non configuré.");
-
-      const token=await googleToken();
       const children=await driveListChildren(token,row.drive_folder_id);
-      const candidates=children
-        .filter((f:any)=>f.name===name && String(f.mimeType||"").startsWith("video/") && Number(f.size||0)===size)
-        .sort((a:any,b:any)=>String(b.createdTime||"").localeCompare(String(a.createdTime||"")));
+      const candidates=children.filter(f=>
+        f.name===name&&Number(f.size)===size&&String(f.mimeType||"").startsWith("video/")&&
+        (coachUpload?f.appProperties?.kcCoachUpload===marker&&f.mimeType===mime:!f.appProperties?.kcCoachUpload)
+      ).sort((a,b)=>String(b.createdTime||"").localeCompare(String(a.createdTime||"")));
+      if(!candidates.length||(coachUpload&&candidates.length!==1)){
+        return json({error:"Impossible d’identifier la vidéo envoyée dans Drive."},409);
+      }
       const file=candidates[0];
-      if(!file) return json({error:"La vidéo n'a pas été retrouvée dans Drive après l'envoi."},409);
-
-      const {data:existing}=await admin.from("coaching_player_videos").select("id").eq("drive_file_id",file.id).maybeSingle();
-      let videoId=existing?.id||null;
-      if(!videoId){
-        const {data:inserted,error:insertErr}=await admin.from("coaching_player_videos").insert({
-          group_id:groupId,player_id:row.player_id,drive_file_id:file.id,file_name:file.name,
-          mime_type:file.mimeType||mime,size_bytes:Number(file.size||size),
-          title:title||null,player_comment:comment||null,uploaded_by:user.id,
-          uploaded_at:file.createdTime||new Date().toISOString(),status:"new"
-        }).select("id").single();
-        if(insertErr)throw insertErr;
-        videoId=inserted.id;
-      }else{
-        const {error:updateErr}=await admin.from("coaching_player_videos").update({
-          title:title||null,player_comment:comment||null,uploaded_by:user.id,status:"new"
-        }).eq("id",videoId);
-        if(updateErr)throw updateErr;
+      // The listing can take time. Revalidate the group and folder before
+      // the privileged write, including after a change of staff or roster.
+      if(coachUpload&&(await destination())?.drive_folder_id!==row.drive_folder_id){
+        return json({error:"Accès ou dossier modifié pendant l’envoi."},403);
+      }
+      const title=String(payload.title||"").trim();
+      const comment=coachUpload?null:String(payload.comment||"").trim()||null;
+      // The unique Drive ID resolves concurrent finalizations. Never reset
+      // feedback, attribution or read state on an existing row.
+      const {data:inserted,error:insertErr}=await admin.from("coaching_player_videos").insert({
+        group_id:groupId,player_id:row.player_id,drive_file_id:file.id,file_name:file.name,
+        mime_type:file.mimeType,size_bytes:size,title:title||null,player_comment:comment,
+        uploaded_by:user.id,uploaded_at:file.createdTime||new Date().toISOString(),status:"new"
+      }).select("id").single();
+      let videoId=inserted?.id;
+      if(insertErr){
+        if(insertErr.code!=="23505")throw insertErr;
+        const {data:existing,error}=await admin.from("coaching_player_videos").select("id")
+          .eq("drive_file_id",file.id).eq("group_id",groupId).eq("player_id",row.player_id)
+          .eq("uploaded_by",user.id).maybeSingle();
+        if(error)throw error;
+        if(!existing)return json({error:"Vidéo déjà indexée."},409);
+        videoId=existing.id;
+      }else if(coachUpload){
+        try{
+          const {error}=await admin.from("coaching_player_video_reads").insert({video_id:videoId,user_id:user.id});
+          if(error)console.warn("[player-drive] author read marker unavailable");
+        }catch{
+          console.warn("[player-drive] author read marker unavailable");
+        }
       }
       return json({ok:true,video_id:videoId,drive_file_id:file.id,name:file.name});
     }
@@ -216,8 +269,7 @@ Deno.serve(async (req:Request)=>{
     }
 
     return json({error:"Action inconnue"},400);
-  }catch(e){
-    console.error(e);
-    return json({error:e?.message||String(e)},500);
+  }catch{
+    return json({error:"Opération Drive impossible. Réessaie dans quelques instants."},500);
   }
 });

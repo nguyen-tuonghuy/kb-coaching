@@ -42,6 +42,7 @@
       </div>
       <div class="headActions">
         <a class="button ghost backNav" id="videosBackLink" href="index.html">← Accueil</a>
+        <button class="primary hidden" type="button" id="toggleCoachUpload" aria-expanded="false" aria-controls="uploadCard">Ajouter une vidéo</button>
         <button class="ghost" id="syncBtn">↻ Synchroniser Drive</button>
         <a class="button ghost hidden" id="driveLink" target="_blank" rel="noopener">Ouvrir le dossier Drive</a>
         <a class="button ghost hidden" id="historyLink" target="_blank" rel="noopener">Historique « Retours staff »</a>
@@ -51,14 +52,14 @@
     <div class="notice hidden" id="staffNotice">Vue entraîneur : analyse vidéo et commentaires horodatés pour ce joueur.</div>
     <div class="small" id="status"></div>
 
-    <section class="upload" id="uploadCard">
-      <div><strong>Ajouter une vidéo</strong><div class="small" style="margin-top:3px">Le fichier est envoyé directement dans ton dossier Google Drive existant.</div></div>
+    <section class="upload hidden" id="uploadCard" aria-labelledby="uploadTitle">
+      <div><strong id="uploadTitle">Ajouter une vidéo</strong><div class="small" id="uploadDestination">Le fichier est envoyé directement dans ton dossier Google Drive existant.</div></div>
       <div class="grid2">
-        <div class="field"><label>Vidéo</label><input id="fileInput" type="file" accept="video/*"></div>
-        <div class="field"><label>Titre (facultatif)</label><input id="titleInput" maxlength="180" placeholder="Ex. Frappes ligne · entraînement"></div>
+        <div class="field"><label for="fileInput">Vidéo</label><input id="fileInput" type="file" accept="video/*"></div>
+        <div class="field"><label for="titleInput">Titre (facultatif)</label><input id="titleInput" maxlength="180" placeholder="Ex. Frappes ligne · entraînement"></div>
       </div>
-      <div class="field"><label>Message au staff (facultatif)</label><textarea id="commentInput" maxlength="1500" placeholder="Ce que tu veux faire regarder, sensation, question…"></textarea></div>
-      <div class="actions"><button class="primary" id="uploadBtn">Envoyer la vidéo</button><span class="small" id="uploadStatus"></span></div>
+      <div class="field"><label for="commentInput">Message au staff (facultatif)</label><textarea id="commentInput" maxlength="1500" placeholder="Ce que tu veux faire regarder, sensation, question…"></textarea></div>
+      <div class="actions"><button class="primary" id="uploadBtn">Envoyer la vidéo</button><span class="small" id="uploadStatus" role="status"></span></div>
       <div class="progress hidden" id="uploadProgress"><div></div></div>
     </section>
 
@@ -182,6 +183,7 @@
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script src="js/video-references.js"></script>
 <script src="js/video-annotations.js"></script>
+<script src="js/video-upload.js"></script>
 <script>
 const SUPABASE_URL='https://chrbzchthloxowlzdvpe.supabase.co';
 const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
@@ -284,17 +286,18 @@ async function init(){
     return;
   }
 
-  if(requestedGroup && requestedPlayer){
+  if(params.has('player')){
+    if(!requestedGroup||!requestedPlayer)throw new Error('Groupe ou joueur manquant.');
     const {data,error}=await db.rpc('get_player_video_config',{p_group_id:requestedGroup,p_player_id:requestedPlayer});
-    if(!error && data?.[0]){
-      state.isCoach=true;
-      state.groupId=requestedGroup;
-      state.playerId=data[0].player_id;
-      state.playerName=data[0].player_name||'Joueur';
-      state.config=data[0];
-      // Group name is optional in coach mode; keep a useful label.
-      state.groupName='Suivi entraîneur';
+    const cfg=data?.[0];
+    if(error||cfg?.player_id!==requestedPlayer||(cfg.group_id&&cfg.group_id!==requestedGroup)){
+      throw new Error('Fiche vidéo du joueur introuvable ou accès refusé.');
     }
+    state.isCoach=true;
+    state.groupId=requestedGroup;
+    state.playerId=cfg.player_id;
+    state.playerName=cfg.player_name||'Joueur';
+    state.config=cfg;
   }
 
   if(!state.groupId){
@@ -340,7 +343,7 @@ function configureUI(){
   $('#subtitle').textContent=state.groupName||'';
   $('#modeLabel').textContent=state.isCoach?'Analyse entraîneur':'Espace joueur';
   $('#staffNotice').classList.toggle('hidden',!state.isCoach);
-  $('#uploadCard').classList.toggle('hidden',state.isCoach);
+  void window.KinballVideoUpload?.mount({db,state,loadVideos});
 
   const cfg=state.config||{};
   $('#driveLink').classList.toggle('hidden',!cfg.drive_folder_id);
@@ -408,35 +411,6 @@ async function syncDrive(){
   if(error)throw error;if(data?.error)throw new Error(data.error);
   setStatus(`${Number(data?.count||0)} vidéo(s) trouvée(s) dans Drive.`,'ok');
   await loadVideos();
-}
-
-async function uploadVideo(){
-  const file=$('#fileInput').files?.[0],status=$('#uploadStatus'),button=$('#uploadBtn');
-  if(!file){status.textContent='Choisis une vidéo.';return}
-  if(!String(file.type||'').startsWith('video/')){status.textContent='Le fichier sélectionné n’est pas une vidéo.';return}
-  button.disabled=true;status.textContent='Préparation de l’envoi…';
-  try{
-    const title=$('#titleInput').value.trim(),comment=$('#commentInput').value.trim();
-    const {data:init,error:initError}=await db.functions.invoke('player-drive',{body:{action:'init_upload',group_id:state.groupId,file_name:file.name,mime_type:file.type||'application/octet-stream',size_bytes:file.size}});
-    if(initError)throw initError;if(init?.error)throw new Error(init.error);
-
-    const progress=$('#uploadProgress'),bar=progress.querySelector('div');progress.classList.remove('hidden');
-    await new Promise((resolve,reject)=>{
-      const xhr=new XMLHttpRequest();xhr.open('PUT',init.upload_url,true);xhr.setRequestHeader('Content-Type',file.type||'application/octet-stream');
-      xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);bar.style.width=p+'%';status.textContent=`Envoi ${p} %`}};
-      xhr.onerror=()=>resolve();
-      xhr.onload=()=>{if((xhr.status>=200&&xhr.status<300)||xhr.status===0)resolve();else reject(new Error(`Google Drive a refusé l’envoi (${xhr.status}).`))};
-      xhr.send(file);
-    });
-
-    status.textContent='Vérification dans Google Drive…';
-    const {data:finalize,error:finalizeError}=await db.functions.invoke('player-drive',{body:{action:'finalize_upload',group_id:state.groupId,file_name:file.name,mime_type:file.type||'application/octet-stream',size_bytes:file.size,title:title||null,comment:comment||null}});
-    if(finalizeError)throw finalizeError;if(finalize?.error)throw new Error(finalize.error);
-
-    $('#fileInput').value='';$('#titleInput').value='';$('#commentInput').value='';bar.style.width='100%';status.textContent='Vidéo envoyée au staff.';
-    await loadVideos();
-  }catch(e){status.textContent=errorText(e);console.error(e)}
-  finally{button.disabled=false}
 }
 
 async function markSeen(videoId){
@@ -982,8 +956,13 @@ $('#logout').onclick=()=>{
   if(hasUnsharedSavedAnalysis()){guardAnalysisExit(signOut);return}
   if(confirm('Voulez-vous vraiment vous déconnecter ?'))signOut();
 };
-$('#syncBtn').onclick=()=>syncDrive().catch(e=>setStatus(errorText(e),'error'));
-$('#uploadBtn').onclick=uploadVideo;
+$('#syncBtn').onclick=async()=>{
+  const sync=$('#syncBtn'),upload=$('#uploadBtn');
+  if(sync.disabled||upload.disabled)return;
+  sync.disabled=upload.disabled=true;
+  try{await syncDrive()}catch(e){setStatus(errorText(e),'error')}
+  finally{sync.disabled=upload.disabled=false}
+};
 $('#closePlayer').onclick=()=>{if(state.reference){location.href=$('#videosBackLink').href;return}guardAnalysisExit(closeVideo)};$('#prevFrame').onclick=()=>step(-1);$('#nextFrame').onclick=()=>step(1);$('#playPause').onclick=togglePlay;
 $$('[data-rate]').forEach(b=>b.onclick=()=>setRate(Number(b.dataset.rate)));
 $('#video').addEventListener('timeupdate',updateTime);
@@ -1028,7 +1007,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'&&!$('#notePopupBackdrop').classList.contains('hidden')){e.preventDefault();closeNotePopup();return}
   if($('#playerBox').classList.contains('hidden'))return;
   const tag=(document.activeElement?.tagName||'').toLowerCase();
-  if(['input','textarea','select'].includes(tag)||document.activeElement?.closest('#technicalReferences'))return;
+  if(['input','textarea','select'].includes(tag)||document.activeElement?.closest('#technicalReferences,#uploadCard,#toggleCoachUpload'))return;
   if(e.key==='ArrowLeft'){e.preventDefault();step(-1)}
   else if(e.key==='ArrowRight'){e.preventDefault();step(1)}
   else if(e.key===' '){e.preventDefault();togglePlay()}
