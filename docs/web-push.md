@@ -10,10 +10,12 @@ Les événements viennent des écritures existantes dans Supabase. L’audit en 
 
 | Événement | Source existante | Destinataires |
 | --- | --- | --- |
-| Nouvelle vidéo | Insertion du dépôt vidéo | Entraîneurs du groupe du joueur actif déposant la vidéo, hors auteur ; compte joueur actif si le dépôt provient d’un entraîneur autorisé |
+| Nouvelle vidéo | Insertion du dépôt vidéo | Les entraîneurs du groupe, sauf l’auteur, pour tout dépôt d’un joueur actif ou d’un entraîneur autorisé. Le joueur actif reçoit aussi l’alerte pour un dépôt du staff, sauf s’il en est l’auteur. |
 | Nouvelle annotation | Insertion d’un repère sur une vidéo partagée ou première transition vers une analyse partagée avec repères | Compte joueur actif de la vidéo, hors auteur |
 | Nouveau message | Insertion dans l’historique de conversation | Joueur actif pour un envoi du staff, entraîneurs du groupe pour un envoi du joueur, hors auteur et hors messages déjà lus |
 | Collecte ouverte | Première insertion de la collecte d’une occurrence | Comptes de l’instantané des participants, toujours liés au bon groupe, actifs, présents et autorisés à saisir pour cette occurrence ouverte |
+
+Sur une installation équipée du rattrapage, appliquer `20261213130000_web_push_coach_upload.sql` après validation. La migration modifie uniquement le choix des destinataires. Un entraîneur également lié au joueur concerné reçoit une seule alerte par appareil, avec le lien joueur. Les dépôts déjà traités ne sont pas renvoyés. Pour revenir au routage précédent, restaurer la fonction de `20261125153000_web_push_video_coaches.sql` après vérification de sa version.
 
 Le contrat vidéo actuel autorise les notes au joueur associé à la vidéo lorsqu’elle est au statut `reviewed`. Il ne modélise aucun partage de notes à l’ensemble d’un groupe. Une annotation est distribuée aux seuls destinataires que le contrat existant autorise. Les repères en brouillon sont regroupés en une seule notification au partage. Les modifications de repères, les sauvegardes et la fermeture de la collecte ne créent pas d’événement. Les imports historiques de Drive sans auteur, détectés par l’action « synchroniser », restent silencieux. Le dépôt vidéo normal enregistre l’auteur dans `uploaded_by`.
 
