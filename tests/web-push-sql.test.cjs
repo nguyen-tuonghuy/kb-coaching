@@ -67,6 +67,8 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
 
   await db.exec(migration('20261212103000_web_push_recovery.sql'));
 
+  await db.exec(migration('20261213130000_web_push_coach_upload.sql'));
+
   async function as(user, role = 'authenticated') {
     await db.exec('reset role');
     await db.query("select set_config('request.jwt.claim.sub',$1,false)", [user || '']);
@@ -108,7 +110,7 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   await assert.rejects(register(outsider, 1), /déjà enregistré/);
   await assert.rejects(db.query('select public.test_web_push($1)', [uuid(31)]), /inactif/);
   await as(absent);
-  await register(absent, 4);
+  const peerDevice = (await register(absent, 4)).rows[0].id;
   await as(coach);
   const coachDevice = (await register(coach, 5)).rows[0].id;
   await assert.rejects(db.query('select public.open_training_player_collection($1,$2)', [session, uuid(90)]), /introuvable/);
@@ -122,6 +124,38 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
   assert.ok(jobs.every(job => job.kind === 'collection' && job.send && job.group === group));
   assert.deepEqual(await claim(), []);
   await finish(jobs, 'sent');
+
+  await t.test('coach uploads reach the player and other group coaches once per device', async () => {
+    await capture(coach, `
+      begin;
+      insert into coaching_group_coaches values ('${group}','${absent}'),('${group}','${player}');
+      insert into coaching_player_videos values
+        ('${uuid(200)}','${group}','${athlete}','new','${coach}',null),
+        ('${uuid(201)}','${group}','${athlete}','new',null,null),
+        ('${uuid(202)}','${group}','${unrelated}','new','${coach}',null);
+    `);
+    const batch = await claim();
+    assert.ok(batch.every(j => j.send && j.kind === 'video' && j.group === group && j.player === athlete));
+    assert.deepEqual(batch.filter(j => j.staff).map(j => j.device), [peerDevice]);
+    assert.deepEqual(batch.filter(j => !j.staff).map(j => j.device).sort(), [first, second].sort());
+    await finish(batch, 'sent');
+
+    await capture(coach, `
+      delete from coaching_player_accounts where player_id='${athlete}';
+      insert into coaching_player_videos values ('${uuid(203)}','${group}','${athlete}','new','${coach}',null);
+    `);
+    const leases = await claimLeases();
+    assert.deepEqual(leases.map(j => j.device).sort(), [first, second, peerDevice].sort());
+    await capture(coach, `
+      delete from coaching_group_coaches where user_id='${absent}';
+      insert into web_push_preferences(user_id,videos) values ('${player}',false);
+    `);
+    await as(null, 'service_role');
+    const blocked = await prepare(leases);
+    assert.equal(blocked.length, 3);
+    assert.ok(blocked.every(j => !j.send));
+    await db.exec('rollback');
+  });
 
   await capture(coach, `
     insert into coaching_player_videos values ('${uuid(60)}','${group}','${athlete}','new','${coach}',null);
