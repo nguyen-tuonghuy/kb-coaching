@@ -380,7 +380,7 @@ test('stale account observations cannot detach the current authenticated device'
   assert.equal(f.unsubscribed,0);
 });
 
-test('returning to a kept-alive page renews a browser-expired subscription without polling',async t=>{
+test('returning to a kept-alive page renews a browser-expired subscription on visibility change',async t=>{
   const f=pushFixture(t), browser=f.browserTab();
   f.permission.permission='granted';
   browser.open();await settle();await browser.click('enable');
@@ -399,12 +399,69 @@ test('returning to a kept-alive page renews a browser-expired subscription witho
   assert.equal(f.permissionRequests,0);
 });
 
+test('visible checks use the announced deadline even inside the 45s cache and stop on logout',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), w=browser.w;
+  dashboard(browser);
+  const timers=new Map();
+  w.setTimeout=(fn,delay)=>{timers.set(fn,delay);return fn;};
+  w.clearTimeout=fn=>timers.delete(fn);
+  let now=Date.now();
+  w.Date.now=()=>now;
+  browser.open();await settle();await browser.click('enable');
+  f.subscription.expirationTime=now+12000;
+  await browser.reconcile();
+  assert.deepEqual([...timers.values()],[12100]);
+  assert.equal(f.unsubscribed,0);
+  now+=12100;
+  const [wake]=timers.keys();
+  timers.delete(wake);wake();await browser.reconcile();
+  assert.equal(f.unsubscribed,1);
+  assert.equal(f.created,2);
+  assert.deepEqual([...timers.values()],[900000]);
+  const [later]=timers.keys();
+  now+=900000;
+  timers.delete(later);later();await browser.reconcile();
+  assert.equal(f.unsubscribed,1);
+  assert.deepEqual([...timers.values()],[900000]);
+  await browser.disconnect();
+  assert.equal(timers.size,0);
+});
+
+test('visible focus and restored pages detect a rotated endpoint without duplicate registration',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), w=browser.w;
+  const app=dashboard(browser);
+  browser.open();await settle();await browser.click('enable');
+  await browser.reconcile();
+  f.newSubscription();
+  app.hide();
+  w.dispatchEvent(new w.Event('focus'));
+  await browser.reconcile();
+  assert.equal(f.registrations(),1);
+  app.show();await browser.reconcile();
+  assert.equal(f.registrations(),2);
+  f.newSubscription();
+  w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));
+  w.dispatchEvent(new w.Event('focus'));
+  await browser.reconcile();
+  assert.equal(f.registrations(),3);
+  f.newSubscription();
+  w.dispatchEvent(new w.Event('focus'));
+  await browser.reconcile();
+  assert.equal(f.registrations(),4);
+  assert.equal(f.unsubscribed,0);
+  await browser.click('disable');
+  w.dispatchEvent(new w.Event('focus'));
+  await browser.reconcile();
+  assert.equal(f.registrations(),4);
+});
+
 function dashboard(browser, visible=true){
   const w=browser.w;
   w.KinballCoach={app:{currentUser:{id:user}}};
   w.document.body.insertAdjacentHTML('afterbegin','<div class="app"><div class="top"></div></div>');
   Object.defineProperty(w.document,'visibilityState',{get:()=>visible?'visible':'hidden'});
   return {
+    hide(){visible=false;w.document.dispatchEvent(new w.Event('visibilitychange'));},
     show(){visible=true;w.document.dispatchEvent(new w.Event('visibilitychange'));},
     notice:()=>w.document.querySelector('#webPushNotice'),
   };
@@ -540,7 +597,7 @@ test('concurrent delivery defers recovery with two bounded retries and no fresh 
   browser.open();await settle();await browser.click('enable');
   browser.w.Date.now=()=>Date.now()+60000;
   const timers=[];
-  browser.w.setTimeout=(fn,delay)=>timers.push({fn,delay});
+  browser.w.setTimeout=(fn,delay)=>{if(delay!==900000)timers.push({fn,delay});};
   f.recovery({deferred:true});
   await browser.reconcile();
   assert.equal(browser.local().checkedAt,0);
@@ -564,7 +621,7 @@ test('a delayed claim cannot run after opt-out or direct account change',async t
     browser.open();await settle();await browser.click('enable');
     browser.w.Date.now=()=>Date.now()+60000;
     let retry;
-    browser.w.setTimeout=fn=>{retry=fn;};
+    browser.w.setTimeout=(fn,delay)=>{if(delay!==900000)retry=fn;};
     f.recovery({deferred:true});
     await browser.reconcile();
     f.recovery({videos:8});

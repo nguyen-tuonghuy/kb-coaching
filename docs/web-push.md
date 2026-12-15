@@ -197,7 +197,7 @@ order by at desc;
 
 ## Rattrapage après expiration
 
-Un refus 404 ou 410 invalide la destination utilisée. Il ne date pas la perte de validité et n’indique pas qui l’a provoquée. Le [standard Push](https://www.w3.org/TR/push-api/#subscription-refreshes) prévoit un renouvellement par le navigateur ou le fournisseur. Le [signal de changement](https://developer.mozilla.org/en-US/docs/Web/API/ServiceWorkerGlobalScope/pushsubscriptionchange_event) dépend du navigateur. Le worker avertit les pages ouvertes dans son périmètre, sans transporter de clé ou de session. Sans page authentifiée, attendre la prochaine ouverture. Les contrôles au premier plan, au retour en ligne et lors d’un changement de permission complètent ce signal. Aucun réveil périodique du navigateur.
+Un refus 404 ou 410 invalide la destination utilisée. Il ne date pas la perte de validité et n’indique pas qui l’a provoquée. Le [standard Push](https://www.w3.org/TR/push-api/#subscription-refreshes) prévoit un renouvellement par le navigateur ou le fournisseur. Le [signal de changement](https://developer.mozilla.org/en-US/docs/Web/API/ServiceWorkerGlobalScope/pushsubscriptionchange_event) dépend du navigateur. Le worker avertit les pages ouvertes dans son périmètre, sans transporter de clé ou de session. Sans page authentifiée, attendre la prochaine ouverture. Les contrôles au premier plan, au retour en ligne et lors d’un changement de permission complètent ce signal. Avec le consentement du compte connecté, la page visible vérifie aussi l’abonnement au retour du focus, à la restauration depuis le cache de navigation et toutes les 15 minutes. Si le navigateur annonce une échéance plus proche, la page programme le contrôle dès son expiration. Aucun réveil périodique du navigateur fermé. Une invalidation distante sans signal peut rester inconnue jusqu’au premier refus du fournisseur.
 
 ### Règles et coût
 
@@ -205,11 +205,13 @@ Après application de `20261212103000_web_push_recovery.sql`, la file conserve l
 
 Les livraisons sont liées à leur appareil. La purge au septième jour de désactivation supprime aussi les lignes de cet appareil, même si certaines ont moins de 48 heures. Ce choix évite de prolonger la conservation des données d’abonnement.
 
-Une fenêtre de 48 heures couvre une réouverture le lendemain et limite les rappels tardifs. Sur une page visible, après rétablissement, le compte reçoit un seul bandeau regroupant les événements admissibles. Les droits, les préférences et les lectures sont revérifiés. Les collectes closes ou déjà renseignées sont exclues. Une acceptation par un autre appareil du même compte écarte le rappel. Si un autre appareil traite encore une livraison concernée, la base diffère le bilan entier. Le navigateur limite les nouvelles tentatives sur la page visible. Un prochain retour au premier plan peut reprendre le contrôle. Une révocation volontaire ne déclenche aucun renouvellement automatique.
+Appliquer `20261216010000_web_push_device_recovery.sql` après la migration de rattrapage. Seule la fonction `public.claim_web_push_recovery(uuid)` change. Les contrôles précédents restent enregistrés. Pour revenir à la version précédente, restaurer uniquement cette fonction depuis `20261212103000_web_push_recovery.sql`.
 
-La réservation du récapitulatif est atomique par compte. Une réponse perdue après validation SQL ou une fermeture avant rendu peut faire manquer le bandeau. Les vidéos et messages restent accessibles dans l’application. Le bandeau ne marque aucun contenu comme lu.
+Pendant 48 heures, chaque appareil peut récupérer ses propres alertes manquées après expiration. Une livraison acceptée, en attente ou déjà récupérée ailleurs ne bloque plus le rappel. La lecture sur un autre appareil continue à compter. Droits, préférences et lectures sont revérifiés. Le récapitulatif exclut les collectes closes ou déjà renseignées.
 
-Aucun nouveau cron, service payant ou envoi Edge. Un index partiel accélère la détection. Le contrôle existant renvoie un booléen supplémentaire. La récupération utilise une RPC authentifiée qui renvoie quatre compteurs ou un signal de report. Lors du premier contrôle des abonnements existants, une inscription idempotente permet de confirmer les clés. Une empreinte locale permet ensuite de repérer une rotation des clés à URL constante. Les contrôles au retour sur la page peuvent augmenter le nombre de lectures par rapport au délai antérieur de quinze minutes. Mesurer les appels et le volume sur le pilote avant extrapolation.
+La page visible affiche un bandeau récapitulatif après rétablissement de l’abonnement. Chaque événement est contrôlé une seule fois par appareil. Une réponse perdue après validation SQL ou une fermeture avant affichage peut faire manquer le bandeau. Les vidéos et messages restent accessibles dans l’application. Le bandeau ne marque aucun contenu comme lu.
+
+Aucun nouveau cron ni envoi Edge de test automatique. Une révocation volontaire reste respectée.
 
 ### Diagnostic
 
@@ -229,7 +231,7 @@ order by e.created_at desc limit 50;
 
 `accepted` indique l’acceptation par le fournisseur, `expired` son refus définitif et `missed` une destination déjà expirée. `retry` décrit la dernière réponse même si les tentatives sont épuisées. `skip` indique un envoi écarté. Une date de contrôle du rattrapage indique une évaluation, y compris si les règles ont exclu le contenu.
 
-### Recette isolée et publication
+### Recette isolée et publication initiale du rattrapage (migration du 12 décembre)
 
 1. Vérifier la migration de cycle de vie existante par son schéma et ses fonctions. Ne pas rejouer une migration déjà installée sous un autre numéro. Sauvegarder les définitions de `public.claim_web_push()`, `public.finish_web_push(jsonb)` et `public.web_push_device_state(uuid,text)`, ainsi que la version du site.
 2. En recette isolée, appliquer uniquement la nouvelle migration transactionnelle. Contrôler que seul le rôle applicatif authentifié peut invoquer la nouvelle RPC parmi les rôles clients. Publier le site et le worker de recette sur une origine distincte avec une base fictive. Conserver les clés VAPID de cet environnement et la fonction Edge existante.

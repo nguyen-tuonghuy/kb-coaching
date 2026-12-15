@@ -145,6 +145,7 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     }
     if (device?.conflict && !explicit) return 'conflict';
     let subscription = await registration.pushManager.getSubscription();
+    lifecycle.scheduleCheck?.(owner,subscription?.expirationTime);
     let keyDigest = await fingerprint(subscription);
     const keysConfirmed = keyDigest && device?.keyDigest === keyDigest;
     const bound = await getBinding();
@@ -228,6 +229,7 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     if (!subscription) {
       try {
         subscription = await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+        lifecycle.scheduleCheck?.(owner,subscription.expirationTime);
         keyDigest = await fingerprint(subscription);
       } catch (error) {
         if (error?.name === 'NotAllowedError' || error?.name === 'InvalidStateError') return 'repair';

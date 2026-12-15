@@ -69,6 +69,8 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
 
   await db.exec(migration('20261213130000_web_push_coach_upload.sql'));
 
+  await db.exec(migration('20261216010000_web_push_device_recovery.sql'));
+
   async function as(user, role = 'authenticated') {
     await db.exec('reset role');
     await db.query("select set_config('request.jwt.claim.sub',$1,false)", [user || '']);
@@ -321,7 +323,7 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
     assert.deepEqual(await summary(5),empty);
   });
 
-  await t.test('wait for outstanding jobs and avoid accepted or recovered events on another device', async () => {
+  await t.test('recover unread events independently despite accepted, pending and recovered deliveries on another device', async () => {
     await as(coach);
     const alternate=(await register(coach,10)).rows[0].id;
     await upload(110,111,112);
@@ -333,19 +335,18 @@ test('Web Push reuses business access, isolates devices and leases delivery', as
     await finish([others[1]],'expired',410);
     await as(coach);
     await register(coach,5,endpoint(116));
-    assert.deepEqual(await summary(5),{deferred:true});
-    assert.equal((await status(uuid(35))).recovery_pending,true);
-    await register(coach,10,endpoint(117));
-    assert.deepEqual(await summary(10),{deferred:true});
-    await as(null,'postgres');
-    assert.equal((await db.query('select count(*)::int as n from private.web_push_deliveries where event_id in ($1,$2,$3) and recovery_checked_at is not null',
-      others.map(j=>j.event))).rows[0].n,0);
+    // One sibling delivery was accepted, one expired and one remains in flight.
+    assert.deepEqual(await summary(5),{...empty,videos:3});
+    assert.equal((await status(uuid(35))).recovery_pending,false);
+    assert.deepEqual(await summary(5),empty);
     await as(null,'service_role');
     await finish([others[2]],'expired',410);
     await as(coach);
-    assert.deepEqual(await summary(5),{...empty,videos:2});
-    assert.deepEqual(await summary(5),empty);
+    await register(coach,10,endpoint(117));
+    assert.equal((await status(uuid(40))).recovery_pending,true);
+    assert.deepEqual(await summary(10),{...empty,videos:2});
     assert.deepEqual(await summary(10),empty);
+    assert.deepEqual(await summary(5),empty);
     await db.query('select public.disable_web_push($1)',[uuid(40)]);
   });
 
