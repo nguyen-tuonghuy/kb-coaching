@@ -41,6 +41,33 @@
   let generation = 0;
   let observedAccount, observation, checked = false, refreshQueued = false;
 
+  // Check only while the signed-in page is visible. A known expiry shortens
+  // the delay without destroying a working subscription before its deadline.
+  let checkTimer;
+  function stopCheck() {
+    clearTimeout(checkTimer);
+    checkTimer = undefined;
+  }
+  function canCheck(owner) {
+    if (!owner || observedAccount?.owner !== owner || document.visibilityState !== 'visible') return false;
+    try {
+      const consent = intent(owner);
+      return consent.enabled && !consent.paused && !pendingCleanup(owner);
+    } catch { return false; }
+  }
+  function scheduleCheck(owner, expires) {
+    if (observedAccount?.owner !== owner) return;
+    stopCheck();
+    if (!canCheck(owner)) return;
+    const remaining = expires - Date.now();
+    const interval = 15 * 60 * 1000;
+    const delay = remaining > 0 ? Math.min(interval, remaining + 100) : interval;
+    checkTimer = setTimeout(() => {
+      checkTimer = undefined;
+      if (canCheck(owner)) refresh();
+    }, delay);
+  }
+
   const clearNotice = () => document.getElementById('webPushNotice')?.remove();
   function clearAccountUI() {
     clearNotice();
@@ -68,6 +95,7 @@
     message.textContent = text;
   }
   function showState(owner, state) {
+    if (observedAccount?.owner === owner && state === 'disabled') stopCheck();
     if (window.KinballCoach?.app?.currentUser?.id !== owner) return;
     if (['blocked','repair','conflict','confirmation','noLock','cleanup','unavailable'].includes(state)) {
       notice(owner, state === 'cleanup' ? 'Désactivation des notifications à terminer.' :
@@ -163,7 +191,7 @@
     return data.session;
   }
 
-  const lifecycle = { storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor, trace, diagnostics, notice, showState,
+  const lifecycle = { scheduleCheck, storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor, trace, diagnostics, notice, showState,
     getBinding, binding, retireDisplay, deviceLock, removeDevice, pendingCleanup, flushRevocation, generation: () => generation };
   const pushModule = () => import('./web-push-settings.js');
 
@@ -177,6 +205,7 @@
       }
       clearAccountUI();
       generation++;
+      stopCheck();
       observedAccount = null;
       observation = null;
       checked = false;
@@ -186,6 +215,7 @@
     if (observedAccount?.owner !== owner) {
       if (observedAccount) clearAccountUI();
       generation++;
+      stopCheck();
       observedAccount = {owner, db};
       checked = false;
       observation = null;
@@ -236,7 +266,10 @@
       }
       return state;
     }).catch(() => 'unknown').finally(() => {
-      if (observation === work) observation = null;
+      if (observation === work) {
+        observation = null;
+        if (generation === captured && checkTimer === undefined) scheduleCheck(owner);
+      }
     });
     observation = work;
     return work;
@@ -252,6 +285,8 @@
           if (error || !owner || (session && session.user?.id !== owner) ||
               (device && device.owner !== owner)) return false;
           generation++;
+          stopCheck();
+          observedAccount = null;
           clearAccountUI();
           checked = false;
           if (device) trace(owner,'Déconnexion volontaire');
@@ -297,8 +332,15 @@
     retryObservation();
   };
   window.addEventListener('online', refresh);
+  const foreground = () => {
+    if (!observation && canCheck(observedAccount?.owner)) refresh();
+  };
+  window.addEventListener('focus', foreground);
+  window.addEventListener('pagehide', stopCheck);
+  window.addEventListener('pageshow', event => { if (event.persisted) foreground(); });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') refresh();
+    else stopCheck();
   });
   navigator.serviceWorker?.addEventListener?.('message', event => {
     if (event.data?.type === 'kc-push-change' && event.source && event.source === navigator.serviceWorker.controller) refresh();
