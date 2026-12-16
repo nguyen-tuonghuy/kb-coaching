@@ -106,16 +106,58 @@
   }
   // Bounded local diagnostic trail. Never store subscription data or message contents.
   const historyKey = owner => intentKey(owner) + ':diagnostics';
+  const recent = at => Number.isFinite(at) && at <= Date.now() && at > Date.now()-30*86400000;
   function diagnostics(owner) {
-    try { return (read(historyKey(owner)) || []).filter(item => item.at > Date.now()-30*86400000); }
-    catch { return []; }
+    try {
+      return (read(historyKey(owner)) || []).filter(item =>
+        recent(item?.at) && typeof item.reason === 'string' && item.reason.length <= 160
+      ).slice(0,32);
+    } catch { return []; }
   }
-  function trace(owner, reason) {
+  function trace(owner, reason, always = false, at = Date.now()) {
+    if (!owner) return;
     try {
       const history = diagnostics(owner);
-      if (history[0]?.reason === reason && history[0].at > Date.now()-600000) return;
-      write(historyKey(owner), [{at:Date.now(),reason}, ...history.slice(0,11)]);
+      if (!always && history[0]?.reason === reason && history[0].at > Date.now()-600000) return;
+      write(historyKey(owner), [{at,reason}, ...history.slice(0,31)]);
     } catch { /* Diagnostics cannot block repairs. */ }
+  }
+
+  // Keep the most recent observation separate so frequent checks never evict incidents.
+  const presenceKey = owner => historyKey(owner) + ':presence';
+  function presence(owner) {
+    try {
+      const last = read(presenceKey(owner));
+      if (recent(last?.at)) return {at:last.at, expires:last.expires};
+    } catch { /* Optional local information. */ }
+  }
+  function observeSubscription(owner, subscription) {
+    try {
+      const expires = subscription.expirationTime;
+      write(presenceKey(owner), {at:Date.now(),expires:Number.isFinite(expires) && expires>0 && expires<=8.64e15 ? expires : null});
+    } catch { /* Keep the last observation on failure. */ }
+  }
+  function archivePresence(owner) {
+    const last = presence(owner);
+    if (!last) return;
+    try {
+      const expiration = Number.isFinite(last.expires) && last.expires > 0 && last.expires <= 8.64e15
+        ? 'échéance le ' + new Date(last.expires).toLocaleString('fr-FR') : 'échéance inconnue';
+      trace(owner,'Présence avant changement · ' + expiration,true,last.at);
+      write(presenceKey(owner),null);
+    } catch { /* Optional local information. */ }
+  }
+  async function unsubscribeBrowser(owner, subscription, reason) {
+    trace(owner,'Désabonnement demandé par Kinball Coach · ' + reason,true);
+    try {
+      const result = await subscription.unsubscribe();
+      trace(owner,(result === true ? 'Désabonnement confirmé' : 'Désabonnement non confirmé') + ' · ' + reason,true);
+      if (result === true) archivePresence(owner);
+      return result;
+    } catch (error) {
+      trace(owner,'Échec du désabonnement · ' + reason,true);
+      throw error;
+    }
   }
 
   const revocationKey = owner => intentKey(owner) + ':revoke';
@@ -161,7 +203,7 @@
     }
   }
 
-  async function removeDevice(db, owner) {
+  async function removeDevice(db, owner, reason = 'nettoyage en attente', requester = owner) {
     const device = storedDevice();
     if (owner && device && device.owner !== owner) throw new Error('Push account changed');
     const deviceOwner = device?.owner ?? owner;
@@ -174,7 +216,9 @@
     const registration = await navigator.serviceWorker?.getRegistration();
     const unsubscribe = async () => {
       const subscription = await registration?.pushManager?.getSubscription();
-      return !subscription || await subscription.unsubscribe() === true;
+      if (!subscription) return true;
+      if (device?.owner) observeSubscription(device.owner,subscription);
+      return await unsubscribeBrowser(deviceOwner ?? requester,subscription,reason) === true;
     };
     const [local, unsubscribed, remote] = await Promise.allSettled([
       retireDisplay(registration),unsubscribe(),flushRevocation(db,deviceOwner),
@@ -191,7 +235,7 @@
     return data.session;
   }
 
-  const lifecycle = { scheduleCheck, storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor, trace, diagnostics, notice, showState,
+  const lifecycle = { scheduleCheck, observeSubscription, archivePresence, presence, unsubscribeBrowser, storedDevice, rememberDevice, intent, rememberIntent, marker, sessionFor, trace, diagnostics, notice, showState,
     getBinding, binding, retireDisplay, deviceLock, removeDevice, pendingCleanup, flushRevocation, generation: () => generation };
   const pushModule = () => import('./web-push-settings.js');
 
@@ -236,7 +280,7 @@
         if (generation !== captured) return;
         rememberIntent(current.owner, intent(current.owner));
         trace(current.owner,'Changement de compte');
-        const removed = await removeDevice(null,current.owner);
+        const removed = await removeDevice(null,current.owner,'changement de compte');
         if (!removed.safe || storedDevice()) return 'cleanup';
       }
       if (generation !== captured) return;
@@ -244,7 +288,7 @@
       if (!storedDevice() && typeof caches !== 'undefined' && await getBinding()) {
         await sessionFor(db, owner);
         if (generation !== captured) return;
-        if (!(await removeDevice(null)).done) return 'cleanup';
+        if (!(await removeDevice(null,null,'liaison locale manquante',owner)).done) return 'cleanup';
       }
       if (!intent(owner).enabled || pendingCleanup(owner)) {
         const device = storedDevice();
@@ -291,7 +335,7 @@
           checked = false;
           if (device) trace(owner,'Déconnexion volontaire');
           if (session) rememberIntent(owner,{...intent(owner),paused:marker(session)});
-          return (await removeDevice(session ? db : null,owner)).safe;
+          return (await removeDevice(session ? db : null,owner,'déconnexion volontaire')).safe;
         });
       } catch {
         // Keep the authenticated session available to retry the privacy cleanup.
