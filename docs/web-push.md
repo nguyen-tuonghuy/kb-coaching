@@ -217,6 +217,14 @@ Aucun nouveau cron ni envoi Edge de test automatique. Une révocation volontaire
 
 Dans **Profil → Notifications → Diagnostic de cet appareil**, comparer l’heure du dernier affichage accepté par le navigateur et les événements locaux. Ces indices restent propres au navigateur. L’acceptation par le fournisseur et la résolution de `showNotification` ne prouvent ni la visibilité effective sur écran verrouillé ni la lecture.
 
+La dernière présence indique quand le navigateur a renvoyé un abonnement. La date d’échéance est celle fournie par le navigateur, qui peut ne rien annoncer. Une présence locale ne garantit pas que le fournisseur accepte encore les envois.
+
+Pour examiner une disparition, relever les lignes qui précèdent la réparation. Une demande de désabonnement indique un appel de Kinball Coach, avec son motif et, si disponible, son résultat. Un signal de changement provenant du navigateur peut aussi suivre une action de l’application. Une absence constatée à la réouverture ne date pas la perte. Comparer les heures avec celles du serveur en tenant compte du fuseau du téléphone.
+
+Le diagnostic reste sur le navigateur. Les entrées affichées couvrent au maximum 30 jours, dans la limite de 32 événements du compte et de 8 signaux du service worker associés à l’appareil. Les contrôles ordinaires actualisent la dernière présence à part. Les nouvelles traces ne recopient ni les clés, ni les adresses d’abonnement, ni les contenus des notifications. Le navigateur peut omettre le signal de changement ou effacer les données locales. L’absence de trace ne permet donc pas d’attribuer la perte à un acteur précis.
+
+En cas d’incident, ouvrir le diagnostic avant toute désactivation ou réinstallation. Vérifier également que le service worker et les pages ont été actualisés. Aucune migration de base de données n’est nécessaire pour ces traces locales.
+
 La requête administrative suivante distingue les tentatives, les réponses et le traitement des rappels sans extraire de données d’abonnement. Remplacer le paramètre par l’identifiant du compte de recette.
 
 ```sql

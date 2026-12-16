@@ -139,15 +139,25 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     let device = storedDevice();
     if (device && device.owner !== owner) {
       rememberIntent(device.owner, intent(device.owner));
-      const removed = await removeDevice(null,device.owner);
+      const removed = await removeDevice(null,device.owner,'changement de compte');
       if (!removed.safe || storedDevice()) return 'cleanup';
       device = null;
     }
     if (device?.conflict && !explicit) return 'conflict';
     let subscription = await registration.pushManager.getSubscription();
+    const moved = subscription && device?.endpoint && device.endpoint !== subscription.endpoint;
+    if (device && (!subscription || moved)) {
+      lifecycle.archivePresence?.(owner);
+      lifecycle.trace?.(owner,subscription ? 'Adresse d’abonnement modifiée dans le navigateur' : 'Abonnement navigateur absent');
+    }
     lifecycle.scheduleCheck?.(owner,subscription?.expirationTime);
     let keyDigest = await fingerprint(subscription);
     const keysConfirmed = keyDigest && device?.keyDigest === keyDigest;
+    if (subscription && device?.keyDigest && !keysConfirmed) {
+      if (!moved) lifecycle.archivePresence?.(owner);
+      lifecycle.trace?.(owner,'Clés de l’abonnement modifiées');
+    }
+    if (subscription && device) lifecycle.observeSubscription?.(owner,subscription);
     const bound = await getBinding();
     const freshCheck = device?.checkedAt > Date.now() - 45000;
     if (!explicit && freshCheck && keysConfirmed && device.sessionMarker === marker(session) && device.id && bound === device.id && subscription?.endpoint === device.endpoint &&
@@ -161,7 +171,7 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
       await sessionFor(db,owner);
       if (generation() !== epoch || !intent(owner).enabled) return 'disabled';
       rememberIntent(owner, {enabled:false});
-      return (await removeDevice(db,owner)).done ? 'disabled' : 'cleanup';
+      return (await removeDevice(db,owner,'révocation côté serveur')).done ? 'disabled' : 'cleanup';
     }
     const legacy = server.state === 'unknown_disabled';
     if (legacy && !explicit) {
@@ -182,9 +192,15 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     const differentKey = oldKey && (
       oldKey.byteLength !== key.length || new Uint8Array(oldKey).some((byte,index) => byte !== key[index])
     );
-    const replace = subscription && (!device || legacy || device.conflict || server.state === 'revoked' ||
-      (server.state === 'expired' && server.matches) || differentKey ||
-      (subscription.expirationTime && subscription.expirationTime <= Date.now()));
+    const replace = subscription && (
+      !device ? 'abonnement sans liaison locale' :
+      legacy ? 'remplacement confirmé d’un ancien abonnement' :
+      device.conflict ? 'conflit d’abonnement' :
+      server.state === 'revoked' ? 'révocation côté serveur' :
+      server.state === 'expired' && server.matches ? 'invalidation par le fournisseur' :
+      differentKey ? 'changement de clé serveur' :
+      subscription.expirationTime && subscription.expirationTime <= Date.now() ? 'échéance du navigateur atteinte' : null
+    );
     const finish = async id => {
       if (!await matchesBrowser(registration,{endpoint:subscription.endpoint,keyDigest})) return 'unknown';
       await guard();
@@ -209,16 +225,26 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
       return await finish(server.id);
     }
     if (server.state === 'expired') lifecycle.trace?.(owner,'Abonnement invalidé par le fournisseur');
-    if (device && !subscription) lifecycle.trace?.(owner,'Abonnement navigateur absent');
-    if (device && subscription && device.endpoint !== subscription.endpoint) lifecycle.trace?.(owner,'Abonnement navigateur remplacé');
     if (replace || !subscription) await retireDisplay(registration);
     if (replace) {
       // The browser can rotate its subscription while Supabase is responding.
       const live = await registration.pushManager.getSubscription();
       if (live?.endpoint !== subscription.endpoint || await fingerprint(live) !== keyDigest) return 'unknown';
       await guard();
-      lifecycle.trace?.(owner, differentKey ? 'Changement de clé serveur' : 'Renouvellement de l’abonnement navigateur');
-      if (await subscription.unsubscribe() !== true) return 'repair';
+      // A tab opened before deployment may still provide the previous lifecycle.
+      let released;
+      if (lifecycle.unsubscribeBrowser) released = await lifecycle.unsubscribeBrowser(owner,subscription,replace);
+      else {
+        lifecycle.trace?.(owner,'Désabonnement demandé par Kinball Coach · ' + replace);
+        try {
+          released = await subscription.unsubscribe();
+          lifecycle.trace?.(owner,(released === true ? 'Désabonnement confirmé' : 'Désabonnement non confirmé') + ' · ' + replace);
+        } catch (error) {
+          lifecycle.trace?.(owner,'Échec du désabonnement · ' + replace);
+          throw error;
+        }
+      }
+      if (released !== true) return 'repair';
       subscription = null;
     }
     if (server.state === 'revoked' || legacy) device = null;
@@ -229,6 +255,7 @@ export async function reconcileDevice(db, owner, lifecycle, explicit = false) {
     if (!subscription) {
       try {
         subscription = await registration.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+        lifecycle.observeSubscription?.(owner,subscription);
         lifecycle.scheduleCheck?.(owner,subscription.expirationTime);
         keyDigest = await fingerprint(subscription);
       } catch (error) {
@@ -290,21 +317,47 @@ export function openSettings(db, owner, lifecycle) {
     try { await sessionFor(db,owner); }
     catch { log.textContent = 'Reconnecte-toi pour consulter ce diagnostic.'; return; }
     const entries = lifecycle.diagnostics?.(owner) || [];
+    const recent = at => Number.isFinite(at) && at <= Date.now() && at > Date.now()-30*86400000;
+    const format = at => new Date(at).toLocaleString('fr-FR');
     try {
       const device = storedDevice();
       const cache = await caches.open('kc-device-binding-v1');
-      const receipt = await (await cache.match(new URL('__push-last-show',location.href)))?.json();
-      if (device?.owner === owner && device.id && receipt?.device === device.id && receipt.at > Date.now()-30*86400000) {
-        entries.unshift({at:receipt.at,reason:'Dernier affichage accepté par le navigateur (lecture inconnue)'});
+      if (device?.owner === owner && device.id) {
+        const cached = async path => {
+          try { return await (await cache.match(new URL(path,location.href)))?.json(); }
+          catch { return null; }
+        };
+        const [receipt,changes] = await Promise.all([cached('__push-last-show'),cached('__push-changes')]);
+        if (receipt?.device === device.id && recent(receipt.at)) {
+          entries.push({at:receipt.at,reason:'Dernier affichage accepté par le navigateur (lecture inconnue)'});
+        }
+        if (changes?.device === device.id && Array.isArray(changes.events)) {
+          const signals = new Map([
+            ['renewed','Le navigateur signale un nouvel abonnement'],
+            ['lost','Le navigateur signale la perte de l’abonnement'],
+            ['unknown','Le navigateur signale un changement d’abonnement']
+          ]);
+          for (const event of changes.events.slice(0,12)) {
+            if (recent(event?.at) && signals.has(event.type)) entries.push({at:event.at,reason:signals.get(event.type)});
+          }
+        }
       }
     } catch { /* The local history is available offline. */ }
     if (epoch !== lifecycle.generation() || !dialog.open || !details.isConnected) return;
-    if (!entries.length) log.textContent = 'Aucun événement récent.';
-    for (const {at,reason} of entries) {
+    log.replaceChildren();
+    const last = lifecycle.presence?.(owner);
+    const line = text => {
       const item = document.createElement('li');
-      item.textContent = new Date(at).toLocaleString('fr-FR') + ' · ' + reason;
+      item.textContent = text;
       log.append(item);
+    };
+    if (last) {
+      line('Dernière présence dans le navigateur · ' + format(last.at));
+      line(Number.isFinite(last.expires) && last.expires > 0 && last.expires <= 8.64e15
+        ? 'Échéance annoncée · ' + format(last.expires) : 'Aucune échéance annoncée par le navigateur');
     }
+    if (!entries.length && !last) log.textContent = 'Aucun événement récent.';
+    for (const {at,reason} of entries.sort((a,b)=>b.at-a.at)) line(format(at) + ' · ' + reason);
   };
   const buttons = Object.fromEntries(['enable', 'disable', 'test', 'save'].map(action =>
     [action, dialog.querySelector(`[data-push-action="${action}"]`)]));
@@ -355,7 +408,7 @@ export function openSettings(db, owner, lifecycle) {
         await sessionFor(db,owner);
         rememberIntent(owner,{enabled:false,optOut:crypto.randomUUID()});
         lifecycle.trace?.(owner,'Désactivation volontaire');
-        if (storedDevice()?.owner === owner) return (await removeDevice(db,owner)).done;
+        if (storedDevice()?.owner === owner) return (await removeDevice(db,owner,'désactivation volontaire')).done;
         return lifecycle.flushRevocation(db,owner);
       });
       status.textContent = labels[done ? 'disabled' : 'cleanup'];

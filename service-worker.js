@@ -1,4 +1,4 @@
-const VERSION = 'kinball-coach-pwa-v4';
+const VERSION = 'kinball-coach-pwa-v5';
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -23,12 +23,15 @@ const PUSH_CACHE = 'kc-device-binding-v1';
 // An authenticated page owns consent and the Supabase session. When none is
 // open, its next startup compares the live subscription to the stored one.
 self.addEventListener('pushsubscriptionchange', event => {
-  event.waitUntil((async () => {
+  const type = event.newSubscription ? 'renewed' : event.oldSubscription ? 'lost' : 'unknown';
+  const diagnostic = recordPushChange(type, Date.now()).catch(() => {});
+  const notify = (async () => {
     const windows = await clients.matchAll({ type: 'window' });
     for (const client of windows) {
       if (client.url.startsWith(self.registration.scope)) client.postMessage({type:'kc-push-change'});
     }
-  })());
+  })();
+  event.waitUntil(Promise.allSettled([diagnostic, notify]));
 });
 const WEB_PUSH_UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const PUSH_COPY = {
@@ -50,6 +53,28 @@ async function pushBinding() {
 function pushDeviceLock(action) {
   const name = 'kc-web-push-device:' + new URL(self.registration.scope).pathname;
   return self.navigator?.locks ? self.navigator.locks.request(name, action) : Promise.resolve();
+}
+
+// Never persist the event itself. It may contain both old and new credentials.
+async function recordPushChange(type, at) {
+  const device = await pushBinding();
+  if (!WEB_PUSH_UUID.test(device)) return;
+  await pushDeviceLock(async () => {
+    // Drop the observation if the account changed while waiting for the lock.
+    if (device !== await pushBinding()) return;
+    const cache = await caches.open(PUSH_CACHE);
+    const key = new URL('__push-changes', self.registration.scope);
+    const response = await cache.match(key);
+    const history = response ? await response.json().catch(() => null) : null;
+    const previous = history?.device === device && Array.isArray(history.events) ? history.events : [];
+    const now = Date.now();
+    const events = [{at,type}, ...previous]
+      .filter(item => Number.isSafeInteger(item?.at) && item.at <= now && item.at > now - 30*86400000 &&
+        ['renewed','lost','unknown'].includes(item.type))
+      .sort((a,b) => b.at - a.at).slice(0,8)
+      .map(item => ({at:item.at,type:item.type}));
+    await cache.put(key, new Response(JSON.stringify({device,events})));
+  });
 }
 
 function pushDestination(data) {

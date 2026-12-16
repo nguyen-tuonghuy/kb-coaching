@@ -853,3 +853,92 @@ test('explicit logout can retire the binding after session expiration',async t=>
   assert.equal(await f.browserTab().reconcile(),'active');
   assert.equal(f.rows.get(proof).state,'revoked');
 });
+
+test('presence survives cached checks and a loss keeps the prior expiry in diagnostics',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), w=browser.w, life=w.testLifecycle;
+  let now=Date.now();
+  w.Date.now=()=>now;
+  browser.open();await settle();await browser.click('enable');
+  const expires=now+86400000;
+  f.subscription.expirationTime=expires;
+  const calls=f.rpcCalls.length;
+  now+=20000;
+  await browser.reconcile();
+  assert.equal(f.rpcCalls.length,calls);
+  assert.equal(life.presence(user).at,now);
+  assert.equal(life.presence(user).expires,expires);
+  assert.equal(life.presence(otherUser),undefined);
+  const before=now;
+  now+=50000;
+  f.loseSubscription();
+  w.dispatchEvent(new w.Event('online'));await browser.reconcile();
+  assert.ok(life.diagnostics(user).some(e=>e.at===before && e.reason.includes(new Date(expires).toLocaleString('fr-FR'))));
+  assert.equal(life.presence(user).expires,null);
+  assert.equal(life.presence(user).at,now);
+  assert.equal(f.unsubscribed,0);
+  const entries=JSON.stringify(life.diagnostics(user));
+  assert.doesNotMatch(entries,/https:|demo-|public|auth/);
+  assert.ok(!entries.includes(browser.local().proof));
+  now+=31*86400000;
+  assert.equal(life.diagnostics(user).length,0);
+  assert.equal(life.presence(user),undefined);
+});
+
+test('each unsubscribe records a reason before calling the browser, including failures and retries',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), life=browser.w.testLifecycle;
+  browser.open();await settle();await browser.click('enable');
+  const order=[];
+  const unsubscribe=f.subscription.unsubscribe;
+  f.subscription.unsubscribe=async()=>{
+    order.push(life.diagnostics(user)[0].reason);
+    return unsubscribe();
+  };
+  f.unsubscribeFailure(true);
+  await browser.click('disable');
+  assert.match(life.diagnostics(user)[0].reason,/Échec du désabonnement · désactivation volontaire/);
+  await browser.click('disable');
+  assert.equal(order.length,2);
+  assert.ok(order.every(reason=>reason==='Désabonnement demandé par Kinball Coach · désactivation volontaire'));
+  assert.equal(life.diagnostics(user).filter(e=>e.reason===order[0]).length,2);
+  f.unsubscribeFailure(false);
+  await f.browserTab().reconcile();
+  assert.equal(order[2],'Désabonnement demandé par Kinball Coach · nettoyage en attente');
+  assert.ok(life.diagnostics(user).some(e=>e.reason==='Désabonnement confirmé · nettoyage en attente'));
+  assert.equal(life.diagnostics(otherUser).length,0);
+});
+
+test('worker signals use the linked device only, validate types and remain separate from local history',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), w=browser.w;
+  browser.open();await settle();await browser.click('enable');
+  const at=Date.now();
+  const changes={device,events:[{at,type:'renewed'},{at,type:'lost'},{at,type:'unknown'},
+    {at:at-31*86400000,type:'lost'},{at:at+86400000,type:'lost'},{at,type:'toString'},{at,type:'secret'}]};
+  w.caches.open=async()=>({match:async url=>url.pathname.endsWith('__push-changes') ? Response.json(changes) : new Response('bad json')});
+  const details=browser.dialog.querySelector('[data-push-log]');
+  details.open=true;
+  await details.ontoggle();
+  assert.match(details.textContent,/Dernière présence/);
+  assert.match(details.textContent,/Aucune échéance annoncée/);
+  assert.equal(details.querySelectorAll('li').length,6);
+  assert.equal(details.textContent.match(/navigateur signale/g).length,3);
+  assert.doesNotMatch(details.textContent,/secret|toString|https:/);
+  changes.device=otherUser;
+  await details.ontoggle();
+  assert.doesNotMatch(details.textContent,/navigateur signale/);
+});
+
+test('local diagnostic quota errors cannot prevent expiration repair or opt-out',async t=>{
+  const f=pushFixture(t), browser=f.browserTab(), w=browser.w;
+  const write=w.localStorage.setItem;
+  w.localStorage.setItem=(key,value)=>{
+    if(key.includes(':diagnostics'))throw new Error('quota');
+    write(key,value);
+  };
+  browser.open();await settle();await browser.click('enable');
+  f.subscription.expirationTime=Date.now()-1;
+  assert.equal(await browser.reconcile(),'active');
+  assert.equal(f.unsubscribed,1);
+  await browser.click('disable');
+  assert.equal(f.unsubscribed,2);
+  assert.equal(w.testLifecycle.diagnostics(user).length,0);
+});
