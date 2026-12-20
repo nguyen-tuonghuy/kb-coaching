@@ -241,7 +241,7 @@
     <option value="personal">Statistiques personnelles uniquement</option>
     <option value="group">Classement d’entraînement du groupe · lecture seule</option>
    </select>
-   <div class="small" style="margin-top:5px">Donne accès au classement pseudonymisé des entraînements.</div>
+   <div class="small" style="margin-top:5px">Le réglage du groupe détermine si les présences et les résultats affichent les noms ou des pseudonymes.</div>
   </div>
   <div class="field" style="margin-top:12px">
    <label for="groupPlayerFollowupMatchStatsAccess" style="display:flex;gap:8px;align-items:flex-start">
