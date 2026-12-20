@@ -308,6 +308,17 @@
     <select id="statsGroup"><option value="">— Choisir un groupe —</option></select>
    </div>
 
+   <div id="groupStatsChoices" class="moduleGrid hidden">
+    <button type="button" class="moduleCard hidden" id="groupStatsMatches" data-group-stats="matches">
+     <strong>Statistiques de match du groupe</strong>
+     <span>Analyse les matchs, les performances offensives et les face-à-face.</span>
+    </button>
+    <button type="button" class="moduleCard hidden" id="groupStatsTraining" data-group-stats="training">
+     <strong>Statistiques d’entraînement du groupe</strong>
+     <span>Consulte les résultats par exercice, les évolutions et les classements.</span>
+    </button>
+   </div>
+   <div id="groupStatsDetails">
    <div class="statsDomainTabs">
     <button class="statsDomainTab active" data-stats-domain="training">Entraînements</button>
     <button class="statsDomainTab" data-stats-domain="matches">Matchs</button>
@@ -557,6 +568,7 @@
      </div>
      <div id="statsImpactContent" style="margin-top:14px"></div>
     </div>
+   </div>
    </div>
  </section>`,
   "matchLibrary": `<section class="panel hidden" id="matchLibrary">
@@ -8817,9 +8829,15 @@ app.statsImpactSaveCoachMessage = async function statsImpactSaveCoachMessage(gro
   }finally{if(save)save.disabled=false;}
 };
 
-app.applyGroupStatsViewerRights = function applyGroupStatsViewerRights(groupId,{readOnly=false}={}){
-  const rights=readOnly?app.playerPortalGroupStatsRights(groupId):{training:true,matches:true};
-  const viewerTitle=rights.training&&rights.matches?'Statistiques du groupe':rights.matches?'Statistiques de match':'Statistiques d’entraînement';
+app.applyGroupStatsViewerRights = function applyGroupStatsViewerRights(groupId,{readOnly=false,domain=null}={}){
+  const allowed=readOnly?app.playerPortalGroupStatsRights(groupId):{training:true,matches:true};
+  const choosing=readOnly&&!domain;
+  const rights={training:allowed.training&&domain!=='matches',matches:allowed.matches&&domain!=='training'};
+  app.$('#groupStatsChoices').classList.toggle('hidden',!choosing);
+  app.$('#groupStatsDetails').classList.toggle('hidden',choosing);
+  app.$('#groupStatsMatches').classList.toggle('hidden',!allowed.matches);
+  app.$('#groupStatsTraining').classList.toggle('hidden',!allowed.training);
+  const viewerTitle=choosing?'Statistiques du groupe':rights.matches?'Statistiques de match du groupe':'Statistiques d’entraînement du groupe';
   const viewerHint=rights.training&&rights.matches?'(entraînements et matchs)':rights.matches?'(matchs)':'(entraînements)';
   const viewerSubtitle=rights.training&&rights.matches?'Résultats, évolutions et analyses de match du groupe':rights.matches?'Analyses de match du groupe':'Résultats, évolutions et classements du groupe';
   app.statsState.readOnlyViewer=!!readOnly;
@@ -8835,21 +8853,40 @@ app.applyGroupStatsViewerRights = function applyGroupStatsViewerRights(groupId,{
   app.$('#openFaceToFaceFromStats')?.classList.toggle('hidden',!!readOnly&&!rights.matches);
   app.$('.statsTab[data-stats-tab="player"]')?.classList.toggle('hidden',!!readOnly);
   app.$('#statsHelpBtn')?.classList.toggle('hidden',!!readOnly);
-  if(app.$('#statsBackHome'))app.$('#statsBackHome').textContent=readOnly?'← Espace joueur':'← Accueil';
+  if(app.$('#statsBackHome'))app.$('#statsBackHome').textContent=!readOnly?'← Accueil':choosing?'← Espace joueur':'← Statistiques du groupe';
   app.$('#openQuickCollectionFromReference')?.classList.toggle('hidden',!!readOnly);
   if(readOnly)app.$('#statsReferenceManager')?.classList.add('hidden');
   return rights;
 };
 
-app.prepareStatsModuleForGroup = async function prepareStatsModuleForGroup(groupId,{readOnly=false}={}){
+app.prepareStatsModuleForGroup = async function prepareStatsModuleForGroup(groupId,{readOnly=false,domain=null}={}){
+  if(readOnly){
+    const allowed=app.playerPortalGroupStatsRights(groupId);
+    const canOpen=domain===null?(allowed.matches||allowed.training):
+      (domain==='matches'||domain==='training')&&allowed[domain];
+    if(!canOpen){
+      throw new Error('Cet accès aux statistiques du groupe n’est pas autorisé.');
+    }
+  }
   app.hideMainModules();app.setMatchHeaderMode(false);
   app.$('#statsHome').classList.remove('hidden');
   app.statsState.viewerReturnGroupId=readOnly?groupId:null;
-  const rights=app.applyGroupStatsViewerRights(groupId,{readOnly});
-  const initialDomain=rights.training?'training':'matches';
+  app.applyGroupStatsViewerRights(groupId,{readOnly,domain});
+  if(readOnly&&!domain){
+    ++app.statsState.loadToken;
+    window.scrollTo({top:0,behavior:'instant'});
+    return;
+  }
+  const initialDomain=domain||'training';
   app.statsState.tab='group';app.statsState.domain=initialDomain;app.statsState.leaderMode='recent';
   app.$$('.statsLeaderboardMode').forEach(b=>b.classList.toggle('active',b.dataset.leaderMode==='recent'));
   app.switchStatsTab('group');
+  if(readOnly&&domain==='matches'){
+    app.statsState.matchList=[];
+    app.statsState.matchDataset=null;
+    app.renderStatsMatchSelector();
+    app.$('#statsMatchSummary').textContent='Chargement…';
+  }
   app.switchStatsDomain(initialDomain);
   await app.loadStatsData(groupId);
   const group=app.statsGroupMeta(groupId);
@@ -9038,6 +9075,7 @@ app.renderStatsMatchesSelection = async function renderStatsMatchesSelection(){
 
   box.innerHTML='<div class="statsEmpty">Chargement…</div>';
   const ds=await app.loadMatchAnalysisDataset(selected);
+  if(groupId!==app.$('#statsGroup').value)return;
   app.statsState.matchDataset=ds;
 
   const attacks=app.statsOutcomeCounts(ds.events,'attack');
@@ -9046,6 +9084,7 @@ app.renderStatsMatchesSelection = async function renderStatsMatchesSelection(){
   const population=app.groupPopulationFromName(group?.name)||'H';
   let offensiveReference=null;
   try{offensiveReference=await app.loadOffensiveReference(population)}catch(e){console.error('stats 1v1 reference',e)}
+  if(groupId!==app.$('#statsGroup').value)return;
   const teamPerformance=app.teamOffensivePerformance(ds.events,offensiveReference);
   const opponentPerformance=app.opponentOffensivePerformance(ds.events,offensiveReference);
   const attackTotals=Object.values(attacks.counts).reduce((a,x)=>({point:a.point+x.point,defended:a.defended+x.defended,attack_fault:a.attack_fault+x.attack_fault,total:a.total+x.total}),{point:0,defended:0,attack_fault:0,total:0});
@@ -9090,6 +9129,7 @@ app.loadStatsMatches = async function loadStatsMatches(){
   }
 
   const list=await app.statsGroupMatchList();
+  if(groupId!==app.$('#statsGroup').value)return;
   app.statsState.matchList=list;
 
   const typeSelect=app.$('#statsMatchTypeFilter');
@@ -9286,16 +9326,17 @@ app.loadStatsImpact = async function loadStatsImpact(){
 
 app.bindStatsControls = function bindStatsControls(){
   const statsGroup=app.$('#statsGroup');
+  app.$$('[data-group-stats]').forEach(button=>button.onclick=()=>{
+    app.prepareStatsModuleForGroup(statsGroup.value,{readOnly:true,domain:button.dataset.groupStats})
+      .catch(e=>{app.handleError('group stats choice',e);alert(e.message||String(e))});
+  });
   if(statsGroup)statsGroup.onchange=async()=>{
     try{
-      const access=(app.playerPortalState.accesses||[]).find(a=>a.group_id===statsGroup.value);
-      if(app.statsState.readOnlyViewer&&!app.playerPortalCanOpenGroupStats(access))throw new Error('Cet accès aux statistiques du groupe n’est pas autorisé.');
       if(app.statsState.readOnlyViewer){
-        const rights=app.applyGroupStatsViewerRights(statsGroup.value,{readOnly:true});
-        if(!app.statsDomainAllowed(app.statsState.domain))app.switchStatsDomain(rights.training?'training':'matches');
+        await app.prepareStatsModuleForGroup(statsGroup.value,{readOnly:true});
+        return;
       }
       await app.loadStatsData(statsGroup.value);
-      if(app.statsState.readOnlyViewer)app.statsState.viewerReturnGroupId=statsGroup.value;
       const group=app.statsGroupMeta(statsGroup.value);
       const pop=app.groupPopulationFromName(group?.name)||'H';
       if(app.$('#statsReferencePopulation'))if(app.$('#statsReferencePopulation'))app.$('#statsReferencePopulation').value=pop;
@@ -10398,7 +10439,15 @@ if(app.$('#openFaceToFaceFromStats'))app.$('#openFaceToFaceFromStats').onclick=(
   window.location.href=`face-a-face.html${params.toString()?'?'+params.toString():''}`;
 };
 
-app.$('#statsBackHome').onclick=()=>{if(app.statsState.readOnlyViewer){history.replaceState(null,'',location.pathname+'#player-home');app.enterMyPlayerPortal(app.statsState.viewerReturnGroupId||app.statsState.groupId||'').catch(e=>app.handleError('return player portal',e));}else app.showAppHome()};
+app.$('#statsBackHome').onclick=()=>{
+  if(!app.statsState.readOnlyViewer)return app.showAppHome();
+  const groupId=app.statsState.viewerReturnGroupId||app.statsState.groupId||'';
+  if(app.$('#groupStatsChoices').classList.contains('hidden')){
+    return app.prepareStatsModuleForGroup(groupId,{readOnly:true}).catch(e=>app.handleError('return group stats',e));
+  }
+  history.replaceState(null,'',location.pathname+'#player-home');
+  app.enterMyPlayerPortal(groupId).catch(e=>app.handleError('return player portal',e));
+};
 
 if(app.$('#statsMatchLatest'))app.$('#statsMatchLatest').onclick=()=>{
   const list=app.statsState.matchList||[];
