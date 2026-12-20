@@ -7384,10 +7384,18 @@ app.statsDirectFaultCounts = function statsDirectFaultCounts(rows){
   return {total,rateFaults,rateAttempts,rate:rateAttempts>0?100*rateFaults/rateAttempts:null};
 };
 
+function directFaultRateLabel(rate){
+  return rate===null?'—':`${rate.toLocaleString('fr-FR',{maximumFractionDigits:1})} %`;
+}
+
+function directFaultRateSample({rate,rateFaults,rateAttempts}){
+  return rate===null?'—':`${directFaultRateLabel(rate)} (${rateFaults}/${rateAttempts})`;
+}
+
 app.statsDirectFaultMetrics = function statsDirectFaultMetrics(rows,type){
   if(type!=='success_attempts')return '';
   const {total,rateFaults,rateAttempts,rate}=app.statsDirectFaultCounts(rows);
-  const display=rate===null?'—':`${rate.toLocaleString('fr-FR',{maximumFractionDigits:1})} %`;
+  const display=directFaultRateLabel(rate);
   const sample=`Échantillon : ${rateFaults} faute${rateFaults===1?'':'s'} / ${rateAttempts} tentative${rateAttempts===1?'':'s'}`;
   return app.statsMetric('Total de fautes directes',total??'—')+
     app.statsMetric('Taux de fautes directes',display,sample);
@@ -7456,7 +7464,7 @@ app.aggregateLeaderboard = function aggregateLeaderboard({
   const endStr=periodEnd||null;
   const min=Number(minAttempts)||0;
 
-  const grouped=new Map();
+  const byPlayer=new Map();
   const seen=new Set();
   for(const r of results){
     const exId=r.exercise_id;
@@ -7470,27 +7478,19 @@ app.aggregateLeaderboard = function aggregateLeaderboard({
     if(startStr && date && date < startStr) continue;
     if(endStr && date && date > endStr) continue;
     const key=r.player_id+'|'+r.session_id+'|'+exId;
-    const rid=r.id||r.result_id||`${key}|${r.successes}|${r.attempts}`;
+    const rid=r.id||r.result_id||`${key}|${r.occurrence_id??''}|${r.successes}|${r.attempts}|${r.direct_faults??''}`;
     if(seen.has(rid)) continue;
     seen.add(rid);
-    if(!grouped.has(key)){
-      grouped.set(key, {player_id:r.player_id, session_id:r.session_id, successes:0, attempts:0});
-    }
-    const g=grouped.get(key);
-    g.successes += Number(r.successes)||0;
-    g.attempts += Number(r.attempts)||0;
-  }
-
-  const byPlayer=new Map();
-  for(const g of grouped.values()){
-    const pid=g.player_id;
+    const pid=r.player_id;
     if(!byPlayer.has(pid)){
-      byPlayer.set(pid, {player_id:pid, successes:0, attempts:0, sessions:new Set()});
+      byPlayer.set(pid, {player_id:pid, successes:0, attempts:0, sessions:new Set(), rows:[]});
     }
     const bp=byPlayer.get(pid);
-    bp.successes += g.successes;
-    bp.attempts += g.attempts;
-    if(g.attempts>0 || g.successes>0) bp.sessions.add(g.session_id);
+    bp.successes += Number(r.successes)||0;
+    bp.attempts += Number(r.attempts)||0;
+    if(r.attempts>0 || r.successes>0) bp.sessions.add(r.session_id);
+    // Keep individual rows so unrecorded faults never inflate the denominator.
+    bp.rows.push(r);
   }
 
   const entries=[];
@@ -7505,6 +7505,7 @@ app.aggregateLeaderboard = function aggregateLeaderboard({
       successes:bp.successes,
       attempts:bp.attempts,
       sessionsCount:bp.sessions.size,
+      directFaults:app.statsDirectFaultCounts(bp.rows),
       rate
     });
   }
@@ -7578,15 +7579,18 @@ app.computeStatsLeaderboard = function computeStatsLeaderboard(){
     return;
   }
   table.innerHTML=`<div class="analysisTableWrap"><table class="analysisTable">
-    <thead><tr><th>Rang</th><th>Joueur</th><th>Taux</th><th>Réussites/Tentatives</th><th>Séances prises en compte</th></tr></thead>
+    <thead><tr><th>Rang</th><th>Joueur</th><th>Réussite</th><th>Réussites/Tentatives</th><th>Fautes directes</th><th>Taux de fautes</th><th>Séances</th></tr></thead>
     <tbody>${entries.map(e=>`<tr>
       <td>${e.rank}</td>
       <td>${app.escapeHtml(e.name)}</td>
       <td>${(e.rate*100).toFixed(1).replace('.',',')} %</td>
       <td>${e.successes}/${e.attempts}</td>
+      <td>${e.directFaults.total??'—'}</td>
+      <td>${directFaultRateSample(e.directFaults)}</td>
       <td>${e.sessionsCount}</td>
     </tr>`).join('')}</tbody>
-  </table></div>`;
+  </table></div>
+  <div class="small">Le taux de fautes (fautes directes/tentatives) ne tient compte que des résultats où les deux valeurs sont renseignées et les tentatives positives.</div>`;
 };
 
 app.statsBarList = function statsBarList(items){
@@ -7668,7 +7672,9 @@ app.renderStatsGroup = function renderStatsGroup(){
   const present=app.statsState.attendance.filter(a=>a.present).length;
   const rate=recorded?Math.round(100*present/recorded):0;
   const evaluated=new Set(app.statsState.results.map(r=>r.player_id)).size;
-  m.innerHTML=app.statsMetric('Présence moyenne',recorded?rate+' %':'—')+app.statsMetric('Joueurs évalués',evaluated||'—');
+  const counts=app.statsState.results.filter(r=>app.statsState.exerciseMap[r.exercise_id]?.measurement_type==='success_attempts');
+  m.innerHTML=app.statsMetric('Présence moyenne',recorded?rate+' %':'—')+app.statsMetric('Joueurs évalués',evaluated||'—')+
+    (counts.length?app.statsDirectFaultMetrics(counts,'success_attempts'):'');
 
   const usage={};
   app.statsState.sessionExercises.forEach(x=>{
@@ -7702,7 +7708,9 @@ app.renderStatsLeaderboard = function renderStatsLeaderboard(rows,ex){
       const successes=used.reduce((a,r)=>a+(Number(r.successes)||0),0);
       const attempts=used.reduce((a,r)=>a+(Number(r.attempts)||0),0);
       if(attempts<5)return;
-      entries.push({pid,name:playerMap[pid]?.display_name||'Joueur',rankingOrder:Number(playerMap[pid]?.ranking_order)||Number.MAX_SAFE_INTEGER,score:100*successes/attempts,display:`${Math.round(100*successes/attempts)} % · ${successes}/${attempts}`,volume:attempts});
+      const faults=app.statsDirectFaultCounts(used);
+      const detail=`Fautes directes · ${faults.total??'—'} · ${directFaultRateSample(faults)}`;
+      entries.push({pid,detail,name:playerMap[pid]?.display_name||'Joueur',rankingOrder:Number(playerMap[pid]?.ranking_order)||Number.MAX_SAFE_INTEGER,score:100*successes/attempts,display:`${Math.round(100*successes/attempts)} % · ${successes}/${attempts}`,volume:attempts});
     }else{
       const vals=used.map(r=>Number(r.numeric_value)).filter(Number.isFinite);
       if(!vals.length)return;
@@ -7719,7 +7727,7 @@ app.renderStatsLeaderboard = function renderStatsLeaderboard(rows,ex){
     ? `${app.statsState.leaderMode==='recent'?'3 derniers résultats':'Toutes les données'} · minimum 5 tentatives`
     : `${app.statsState.leaderMode==='recent'?'Moyenne des 3 derniers résultats':'Moyenne globale'}${ex.measurement_type==='time_seconds'?' · temps le plus bas en tête':''}`;
   if(!entries.length){leader.innerHTML='<div class="statsEmpty">Pas encore assez de données pour établir un classement.</div>';return}
-  leader.innerHTML=entries.slice(0,10).map((x,i)=>`<div class="leaderRow"><div class="leaderRank">${i+1}</div><div><strong>${app.statsEscape(x.name)}</strong><div class="small">${x.volume} ${ex.measurement_type==='success_attempts'?'tentative'+(x.volume>1?'s':''):'résultat'+(x.volume>1?'s':'')}</div></div><strong>${app.statsEscape(x.display)}</strong></div>`).join('');
+  leader.innerHTML=entries.slice(0,10).map((x,i)=>`<div class="leaderRow"><div class="leaderRank">${i+1}</div><div><strong>${app.statsEscape(x.name)}</strong><div class="small">${x.volume} ${ex.measurement_type==='success_attempts'?'tentative'+(x.volume>1?'s':''):'résultat'+(x.volume>1?'s':'')}</div></div><strong>${app.statsEscape(x.display)}</strong>${x.detail?`<div class="small" style="grid-column:2/-1">${app.statsEscape(x.detail)}</div>`:''}</div>`).join('');
 };
 
 app.statsDomainAllowed = function statsDomainAllowed(domain){
