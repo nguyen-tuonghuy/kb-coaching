@@ -261,7 +261,7 @@ async function init(){
   if(!state.groupId){
     const [accessRes,matchRes]=await Promise.all([
       db.rpc('get_my_player_access'),
-      db.rpc('get_my_player_match_stats_access').catch(error=>{console.warn('[player match stats]',error);return {data:[]}})
+      Promise.resolve(db.rpc('get_my_player_match_stats_access')).catch(error=>{console.warn('[player match stats]',error);return {data:[]}})
     ]);
     if(accessRes.error)throw accessRes.error;
     if(matchRes.error)console.warn('[player match stats]',matchRes.error);
