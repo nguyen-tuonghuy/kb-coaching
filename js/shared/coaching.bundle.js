@@ -244,7 +244,7 @@
     <option value="personal">Statistiques personnelles uniquement</option>
     <option value="group">Classement d’entraînement du groupe · lecture seule</option>
    </select>
-   <div class="small" style="margin-top:5px">Donne accès au classement pseudonymisé des entraînements.</div>
+   <div class="small" style="margin-top:5px">Le réglage du groupe détermine si les présences et les résultats affichent les noms ou des pseudonymes.</div>
   </div>
   <div class="field" style="margin-top:12px">
    <label for="groupPlayerFollowupMatchStatsAccess" style="display:flex;gap:8px;align-items:flex-start">
@@ -5686,6 +5686,70 @@ app.renderGroupsList = function renderGroupsList(){
   });
 };
 
+let anonymityLoad=0;
+const anonymityWrites=new Map();
+
+app.loadTrainingStatsAnonymity = async function loadTrainingStatsAnonymity(group){
+  const input=app.$('#groupTrainingStatsAnonymity');
+  const status=app.$('#groupTrainingStatsAnonymityStatus');
+  if(!input||!status)return;
+  const token=++anonymityLoad;
+  const groupId=group.id,userId=app.currentUser?.id;
+  const current=()=>token===anonymityLoad && app.groupState.currentGroupId===groupId && app.currentUser?.id===userId;
+  input.onchange=null;
+  input.disabled=true;
+  input.indeterminate=true;
+  status.textContent='Chargement du réglage…';
+  let saved;
+  try{
+    // Reopening a group while its write is in flight must not restore the old setting.
+    if(anonymityWrites.has(groupId))await anonymityWrites.get(groupId);
+    if(!current())return;
+    const {data,error}=await app.db.rpc('get_training_stats_anonymity',{p_group_id:groupId});
+    if(!current())return;
+    if(error||typeof data!=='boolean')throw error||new Error('Réponse invalide');
+    saved=data;
+    input.checked=saved;
+    input.indeterminate=false;
+    input.disabled=false;
+    status.textContent='';
+  }catch{
+    if(current())status.textContent='Réglage indisponible. Rouvre le groupe pour réessayer.';
+    return;
+  }
+
+  input.onchange=async()=>{
+    if(!current()||input.disabled)return;
+    const next=input.checked;
+    if(next===saved)return;
+    if(!next&&!window.confirm(`Afficher les noms dans les statistiques d’entraînement du groupe « ${group.name} » ? Les joueurs autorisés à consulter les statistiques du groupe pourront associer les noms aux présences et aux résultats, y compris pour les séances passées.`)){
+      input.checked=saved;
+      return;
+    }
+    input.disabled=true;
+    status.textContent='Enregistrement…';
+    const write=async()=>{
+      try{
+        const {data,error}=await app.db.rpc('set_training_stats_anonymity',{p_group_id:groupId,p_anonymized:next});
+        if(!current())return;
+        if(error||data!==next)throw error||new Error('Réponse invalide');
+        saved=data;
+        input.disabled=false;
+        status.textContent=saved?'Anonymisation activée.':'Les noms sont visibles par les joueurs autorisés.';
+      }catch{
+        if(current()){
+          input.indeterminate=true;
+          status.textContent='Enregistrement non confirmé. Rouvre le groupe pour vérifier le réglage.';
+        }
+      }
+    };
+    const pending=write();
+    anonymityWrites.set(groupId,pending);
+    await pending;
+    anonymityWrites.delete(groupId);
+  };
+};
+
 app.openGroupDetail = async function openGroupDetail(groupId,{inlineBody=null}={}){
   try{
     let g=app.groupState.groups.find(x=>x.id===groupId);
@@ -5721,6 +5785,7 @@ app.openGroupDetail = async function openGroupDetail(groupId,{inlineBody=null}={
     if(app.$('#groupSelectionName'))app.$('#groupSelectionName').value='';
     if(!inlineBody)window.scrollTo({top:0,behavior:'instant'});
 
+    void app.loadTrainingStatsAnonymity(g);
     const [players,selections,playerAccessResult]=await Promise.all([
       app.fetchGroupPlayers(groupId),
       app.fetchGroupSelections(groupId,{includeArchived:true}),
