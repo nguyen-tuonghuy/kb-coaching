@@ -956,7 +956,15 @@ if(app.$('#openFaceToFaceFromStats'))app.$('#openFaceToFaceFromStats').onclick=(
   window.location.href=`face-a-face.html${params.toString()?'?'+params.toString():''}`;
 };
 
-app.$('#statsBackHome').onclick=()=>{if(app.statsState.readOnlyViewer){history.replaceState(null,'',location.pathname+'#player-home');app.enterMyPlayerPortal(app.statsState.viewerReturnGroupId||app.statsState.groupId||'').catch(e=>app.handleError('return player portal',e));}else app.showAppHome()};
+app.$('#statsBackHome').onclick=()=>{
+  if(!app.statsState.readOnlyViewer)return app.showAppHome();
+  const groupId=app.statsState.viewerReturnGroupId||app.statsState.groupId||'';
+  if(app.$('#groupStatsChoices').classList.contains('hidden')){
+    return app.prepareStatsModuleForGroup(groupId,{readOnly:true}).catch(e=>app.handleError('return group stats',e));
+  }
+  history.replaceState(null,'',location.pathname+'#player-home');
+  app.enterMyPlayerPortal(groupId).catch(e=>app.handleError('return player portal',e));
+};
 
 if(app.$('#statsMatchLatest'))app.$('#statsMatchLatest').onclick=()=>{
   const list=app.statsState.matchList||[];

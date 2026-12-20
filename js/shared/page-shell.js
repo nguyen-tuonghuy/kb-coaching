@@ -305,6 +305,17 @@
     <select id="statsGroup"><option value="">— Choisir un groupe —</option></select>
    </div>
 
+   <div id="groupStatsChoices" class="moduleGrid hidden">
+    <button type="button" class="moduleCard hidden" id="groupStatsMatches" data-group-stats="matches">
+     <strong>Statistiques de match du groupe</strong>
+     <span>Analyse les matchs, les performances offensives et les face-à-face.</span>
+    </button>
+    <button type="button" class="moduleCard hidden" id="groupStatsTraining" data-group-stats="training">
+     <strong>Statistiques d’entraînement du groupe</strong>
+     <span>Consulte les résultats par exercice, les évolutions et les classements.</span>
+    </button>
+   </div>
+   <div id="groupStatsDetails">
    <div class="statsDomainTabs">
     <button class="statsDomainTab active" data-stats-domain="training">Entraînements</button>
     <button class="statsDomainTab" data-stats-domain="matches">Matchs</button>
@@ -554,6 +565,7 @@
      </div>
      <div id="statsImpactContent" style="margin-top:14px"></div>
     </div>
+   </div>
    </div>
  </section>`,
   "matchLibrary": `<section class="panel hidden" id="matchLibrary">
