@@ -65,3 +65,36 @@ test('Exercice récent et global, groupe hors exercices chronométrés',()=>{
   app.renderStatsLeaderboard([result('01',null,{numeric_value:25})],exerciseMap.time);
   assert.doesNotMatch(app.$('#statsLeaderboard').innerHTML,/Fautes/);
 });
+
+test('Séances non consécutives, même date et combinaison avec les autres filtres',()=>{
+  const app=setup([result('01',2),result('02',2),result('03',0,{attempts:15}),
+    result('bis',1),result('03',1,{exercise_id:'b'}),result('05',2)]);
+  const options={...app.statsState,sessions:[...sessions,{...sessions[2],id:'bis'}],
+    selectedExerciseIds:['a'],selectedSessionIds:['01','03','05'],minAttempts:20};
+  const [entry]=app.aggregateLeaderboard(options);
+  assert.equal(entry.sessionsCount,2);
+  assert.equal(entry.rate,6/20);
+  assert.equal(entry.directFaults.rate,10);
+  assert.equal(app.aggregateLeaderboard({...options,minAttempts:21}).length,0);
+  assert.equal(app.aggregateLeaderboard({...options,selectedSessionIds:[]}).length,0);
+});
+
+test('Le choix vide efface le classement, les autres périodes ignorent les cases cochées',()=>{
+  const app=setup([result('01',2),result('02',1),result('03',0)]);
+  app.$('#statsLeaderboardExercises').selectedOptions=[];
+  const period=app.$('#statsLeaderboardPeriod');
+  const checked=[{value:'01'},{value:'03'}];
+  app.$$=selector=>selector==='#statsLeaderboardSessions input:checked'?checked:[];
+  app.$('#statsLeaderboardStart').value='2026-01-02';
+  app.$('#statsLeaderboardEnd').value='2026-01-02';
+  for(const [mode,count] of [['all',3],['range',1],['sessions',2]]){
+    period.value=mode;
+    app.computeStatsLeaderboard();
+    assert.equal(app.statsState.leaderboardCache[0].sessionsCount,count);
+  }
+  checked.length=0;
+  app.computeStatsLeaderboard();
+  assert.equal(app.statsState.leaderboardCache,null);
+  assert.equal(app.$('#statsLeaderboardTable').innerHTML,'');
+  assert.match(app.$('#statsLeaderboardSummary').textContent,/au moins une séance/);
+});

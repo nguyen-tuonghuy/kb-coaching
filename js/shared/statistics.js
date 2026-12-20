@@ -118,6 +118,7 @@ app.aggregateLeaderboard = function aggregateLeaderboard({
   players=[],
   exerciseMap={},
   selectedExerciseIds=[],
+  selectedSessionIds=null,
   periodStart=null,
   periodEnd=null,
   minAttempts=0,
@@ -125,6 +126,7 @@ app.aggregateLeaderboard = function aggregateLeaderboard({
 }){
   const sessionMap=Object.fromEntries(sessions.map(s=>[s.id,s]));
   const playerMap=Object.fromEntries(players.map(p=>[p.id,p]));
+  const sessionSet=selectedSessionIds===null?null:new Set(selectedSessionIds);
   const exSet=new Set(selectedExerciseIds.filter(Boolean));
   const startStr=periodStart||null;
   const endStr=periodEnd||null;
@@ -133,6 +135,7 @@ app.aggregateLeaderboard = function aggregateLeaderboard({
   const byPlayer=new Map();
   const seen=new Set();
   for(const r of results){
+    if(sessionSet && !sessionSet.has(r.session_id)) continue;
     const exId=r.exercise_id;
     if(exSet.size && !exSet.has(exId)) continue;
     const ex=exerciseMap[exId];
@@ -201,19 +204,70 @@ app.renderStatsLeaderboards = function renderStatsLeaderboards(){
     const current=new Set([...sel.selectedOptions].map(o=>o.value));
     sel.innerHTML=exs.map(ex=>`<option value="${app.escapeHtml(ex.id)}" ${current.has(ex.id)?'selected':''}>${app.escapeHtml(ex.name)}</option>`).join('');
   }
-  const start=app.$('#statsLeaderboardStart'), end=app.$('#statsLeaderboardEnd');
-  const p=app.$('#statsLeaderboardPeriod');
-  if(p && start && end){
-    const disabled=p.value!=='range';
-    start.disabled=disabled; end.disabled=disabled;
-  }
+  updateLeaderboardPeriod();
 };
+
+function clearLeaderboardResults(message=''){
+  app.statsState.leaderboardCache=null;
+  const summary=app.$('#statsLeaderboardSummary'),table=app.$('#statsLeaderboardTable');
+  if(summary)summary.textContent=message;
+  if(table)table.innerHTML='';
+}
+
+function selectedLeaderboardSessions(){
+  return app.$$('#statsLeaderboardSessions input:checked').map(input=>input.value);
+}
+
+function updateSessionCount(){
+  const count=selectedLeaderboardSessions().length;
+  app.$('#statsLeaderboardSessionCount').textContent=count
+    ? `${count} séance${count>1?'s sélectionnées':' sélectionnée'}`
+    : 'Coche au moins une séance.';
+}
+
+function updateLeaderboardPeriod(){
+  const period=app.$('#statsLeaderboardPeriod')?.value;
+  if(!period)return;
+  app.$('#statsLeaderboardDates').classList.toggle('hidden',period!=='range');
+  app.$('#statsLeaderboardStart').disabled=app.$('#statsLeaderboardEnd').disabled=period!=='range';
+  app.$('#statsLeaderboardSessionPicker').classList.toggle('hidden',period!=='sessions');
+  if(period!=='sessions')return;
+
+  const box=app.$('#statsLeaderboardSessions');
+  const sessions=app.statsState.sessions;
+  if(!sessions.length){
+    app.$('#statsLeaderboardSessionCount').textContent='Aucune séance disponible.';
+    return;
+  }
+  if(!box.childElementCount){
+    const dates=new Map();
+    for(const session of sessions){
+      const date=session.trained_on;
+      if(!dates.has(date))dates.set(date,[]);
+      dates.get(date).push(session);
+    }
+    const format=new Intl.DateTimeFormat('fr-FR',{weekday:'short',day:'numeric',month:'short',year:'numeric',timeZone:'UTC'});
+    box.innerHTML=[...dates].sort(([a],[b])=>b.localeCompare(a)).map(([date,day])=>{
+      const label=format.format(new Date(date));
+      return day.map((session,index)=>{
+        const suffix=day.length>1?` · Séance ${index+1}`:'';
+        return `<label class="statsMatchChoice"><input type="checkbox" value="${app.escapeAttr(session.id)}"><span><strong>${app.escapeHtml(label+suffix)}</strong></span></label>`;
+      }).join('');
+    }).join('');
+  }
+  updateSessionCount();
+}
 
 app.computeStatsLeaderboard = function computeStatsLeaderboard(){
   const groupId=app.$('#statsGroup')?.value||app.statsState.groupId||'';
   const sel=app.$('#statsLeaderboardExercises');
   const selectedExerciseIds=sel?[...sel.selectedOptions].map(o=>o.value):[];
   const period=app.$('#statsLeaderboardPeriod')?.value||'all';
+  const selectedSessionIds=period==='sessions'?selectedLeaderboardSessions():null;
+  if(selectedSessionIds?.length===0){
+    clearLeaderboardResults(app.statsState.sessions.length?'Coche au moins une séance pour calculer le classement.':'Aucune séance disponible.');
+    return;
+  }
   let periodStart=null, periodEnd=null;
   if(period==='range'){
     periodStart=app.$('#statsLeaderboardStart')?.value||null;
@@ -226,6 +280,7 @@ app.computeStatsLeaderboard = function computeStatsLeaderboard(){
     players:app.statsState.players||[],
     exerciseMap:app.statsState.exerciseMap||{},
     selectedExerciseIds,
+    selectedSessionIds,
     periodStart,
     periodEnd,
     minAttempts,
@@ -286,9 +341,11 @@ app.loadStatsData = async function loadStatsData(groupId){
   const loadToken=++app.statsState.loadToken;
   const requestedView=app.statsState.readOnlyViewer?'player':'staff';
   app.statsState.groupId=groupId;
-  app.statsState.viewerRole=null;app.statsState.sessions=[];app.statsState.attendance=[];app.statsState.sessionExercises=[];app.statsState.results=[];app.statsState.players=[];app.statsState.exerciseMap={};app.statsState.sessionMap={};app.statsState.leaderboardCache=null;
-  if(app.$('#statsLeaderboardSummary'))app.$('#statsLeaderboardSummary').textContent='';
-  if(app.$('#statsLeaderboardTable'))app.$('#statsLeaderboardTable').innerHTML='';
+  app.statsState.viewerRole=null;app.statsState.sessions=[];app.statsState.attendance=[];app.statsState.sessionExercises=[];app.statsState.results=[];app.statsState.players=[];app.statsState.exerciseMap={};app.statsState.sessionMap={};
+  // Session identifiers are local to one dataset, even when reloading the same group.
+  const box=app.$('#statsLeaderboardSessions');
+  if(box)box.innerHTML='';
+  clearLeaderboardResults();
   app.populateStatsSelectors();app.renderStatsAll();
   if(!groupId)return;
   if(app.statsState.readOnlyViewer&&!app.statsState.viewerCanTraining){app.$('#statsStatus').textContent='';return}
@@ -1937,15 +1994,19 @@ app.bindStatsControls = function bindStatsControls(){
   const statsExerciseFocus=app.$('#statsExerciseFocus');
   if(statsExerciseFocus)statsExerciseFocus.onchange=app.renderStatsExercise;
 
-  const statsLeaderboardExercises=app.$('#statsLeaderboardExercises');
-  if(statsLeaderboardExercises)statsLeaderboardExercises.onchange=()=>{ if(app.statsState.tab==='leaderboards')app.renderStatsLeaderboards(); };
-
-  const statsLeaderboardPeriod=app.$('#statsLeaderboardPeriod');
-  if(statsLeaderboardPeriod)statsLeaderboardPeriod.onchange=()=>{
-    const range=statsLeaderboardPeriod.value==='range';
-    const start=app.$('#statsLeaderboardStart'), end=app.$('#statsLeaderboardEnd');
-    if(start)start.disabled=!range;
-    if(end)end.disabled=!range;
+  for(const id of ['Exercises','Start','End','MinAttempts']){
+    const control=app.$('#statsLeaderboard'+id);
+    if(control)control.oninput=control.onchange=()=>clearLeaderboardResults();
+  }
+  const period=app.$('#statsLeaderboardPeriod');
+  if(period)period.onchange=()=>{
+    clearLeaderboardResults();
+    updateLeaderboardPeriod();
+  };
+  const sessions=app.$('#statsLeaderboardSessions');
+  if(sessions)sessions.onchange=()=>{
+    clearLeaderboardResults();
+    updateSessionCount();
   };
 
   const statsLeaderboardCompute=app.$('#statsLeaderboardCompute');
@@ -1955,13 +2016,14 @@ app.bindStatsControls = function bindStatsControls(){
   if(statsLeaderboardClear)statsLeaderboardClear.onclick=()=>{
     const sel=app.$('#statsLeaderboardExercises');
     if(sel)sel.value='';
-    const p=app.$('#statsLeaderboardPeriod'); if(p)p.value='all';
-    const start=app.$('#statsLeaderboardStart'), end=app.$('#statsLeaderboardEnd');
-    if(start){start.value='';start.disabled=true;}
-    if(end){end.value='';end.disabled=true;}
-    app.$('#statsLeaderboardSummary').textContent='';
-    app.$('#statsLeaderboardTable').innerHTML='';
-    app.statsState.leaderboardCache=null;
+    if(period)period.value='all';
+    if(sessions)sessions.innerHTML='';
+    app.$('#statsLeaderboardStart').value='';
+    app.$('#statsLeaderboardEnd').value='';
+    const min=app.$('#statsLeaderboardMinAttempts');
+    min.value=min.defaultValue;
+    updateLeaderboardPeriod();
+    clearLeaderboardResults();
   };
 
   app.$$('.statsLeaderboardMode').forEach(b=>b.onclick=()=>{
