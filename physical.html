@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0B315B">
+  <title>Kinball Coach · Préparation physique</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="kinball-brand/logo-symbol.png">
+  <link rel="icon" type="image/png" href="kinball-brand/favicon.png">
+  <link rel="stylesheet" href="css/physical.css">
+  <link rel="stylesheet" href="css/common.css">
+</head>
+<body>
+  <header class="panel physicalRow">
+    <div class="kcBrand" aria-label="Kinball Coach"><img class="kcBrandMark" src="kinball-brand/logo-symbol.png" alt=""><span class="kcBrandWord"><span class="kcBrandKin">Kinball</span><span class="kcBrandCoach">Coach</span></span></div>
+    <div><a class="ghost backNav" id="home" href="index.html">← Accueil</a></div>
+  </header>
+  <main>
+    <h1>Préparation physique</h1>
+    <div class="panel" id="navigation" hidden>
+      <label>Espace et groupe<select id="access"></select></label>
+      <div id="weekPicker" hidden>
+      <div class="physicalRow">
+        <button id="prev" aria-label="Semaine précédente">←</button>
+        <strong id="period"></strong>
+        <button id="next" aria-label="Semaine suivante">→</button>
+      </div>
+      <div class="physicalRow">
+        <label>Aller au <input type="date" id="date" min="2000-01-03" max="2099-12-31"></label>
+        <button id="today">Aujourd’hui</button>
+      </div>
+      </div>
+    </div>
+    <p id="notice" role="status" tabindex="-1">Connexion…</p>
+    <button hidden id="retry">Réessayer</button>
+    <div id="view"></div>
+  </main>
+  <dialog id="editor" role="dialog" aria-modal="true" aria-labelledby="heading">
+    <div class="physicalRow">
+      <h2 id="heading"></h2>
+      <button id="close" aria-label="Fermer">✕</button>
+    </div>
+    <div id="fields"></div>
+    <p id="error" role="alert" class="error"></p>
+  </dialog>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <script src="js/physical-programs.js"></script>
+  <script src="js/physical.js"></script>
+  <script src="js/pwa.js"></script>
+</body>
+</html>
