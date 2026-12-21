@@ -9,6 +9,7 @@ const root=path.resolve(__dirname,'..');
 const migration=fs.readFileSync(path.join(root,'supabase/migrations/20261124173651_player_training_statistics.sql'),'utf8');
 const viewMigration=fs.readFileSync(path.join(root,'supabase/migrations/20261124180256_training_statistics_view_mode.sql'),'utf8');
 const occurrencesMigration=fs.readFileSync(path.join(root,'supabase/migrations/20261124231734_training_statistics_occurrences.sql'),'utf8');
+const personalMigration=fs.readFileSync(path.join(root,'supabase/migrations/20261221120000_player_personal_training_results.sql'),'utf8');
 
 const COACH='11111111-1111-4111-8111-111111111111';
 const COACH_ONLY='17171717-1717-4717-8717-171717171717';
@@ -153,6 +154,22 @@ async function dataset(db,view){
   const result=await db.query(sql,view?[GROUP,view]:[GROUP]);
   return result.rows[0].value;
 }
+
+test('collective RPC remains byte-for-byte identical after a personal result',async()=>{
+  const db=await makeDB();
+  try{
+    await db.exec(personalMigration);
+    await asUser(db,COACH);
+    const before=await dataset(db,'staff');
+    await asUser(db,ALICE_USER);
+    await db.query(`select public.save_my_training_personal_result(
+      $1::uuid,null,$2::uuid,$3::date,null,3,4,0,null,null,$4::uuid,null
+    )`,[GROUP,EXERCISE,'2026-11-21','aaaaaaaa-0000-4000-8000-000000000001']);
+    await asUser(db,COACH);
+    const after=await dataset(db,'staff');
+    assert.deepEqual(after,before);
+  }finally{await db.close()}
+});
 
 test('two players receive identical results with caller-specific names and stable aliases',async()=>{
   const db=await makeDB();

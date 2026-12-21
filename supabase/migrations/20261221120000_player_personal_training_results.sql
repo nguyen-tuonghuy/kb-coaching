@@ -61,12 +61,6 @@ create table if not exists public.training_personal_results (
   ),
   unique (group_id, player_id, client_request_id)
 );
--- Compatibilité avec une première exécution de cette migration qui aurait
--- créé l'ancienne unicité limitée au joueur.
-alter table public.training_personal_results
-  drop constraint if exists training_personal_results_player_id_client_request_id_key;
-create unique index if not exists training_personal_results_group_player_request_unique
-  on public.training_personal_results(group_id, player_id, client_request_id);
 
 create index if not exists training_personal_results_group_player_date_idx
   on public.training_personal_results(group_id, player_id, trained_on desc, created_at desc);

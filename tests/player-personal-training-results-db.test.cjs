@@ -5,6 +5,7 @@ const path=require('node:path');
 const {PGlite}=require('@electric-sql/pglite');
 
 const root=path.resolve(__dirname,'..');
+const mainTrainingStatsMigration=fs.readFileSync(path.join(root,'supabase/migrations/20261220155612_player_training_stats.sql'),'utf8');
 const personalMigration=fs.readFileSync(path.join(root,'supabase/migrations/20261221120000_player_personal_training_results.sql'),'utf8');
 
 const COACH_A='11111111-1111-4111-8111-111111111111';
@@ -98,11 +99,23 @@ insert into public.training_results values
   ('99999999-9999-4999-8999-999999999991','${SESSION}','${EX_COUNTS}','${ALICE}',8,10,null,null);
 `;
 
-async function makeDB(t){
+async function makeDB(t,{personal=true}={}){
   const db=new PGlite();
   t.after(()=>db.close());
   await db.exec(fixture);
-  await db.exec(personalMigration);
+  if(personal)await db.exec(personalMigration);
+  return db;
+}
+async function makeCompatibilityDB(t){
+  const db=await makeDB(t,{personal:false});
+  await db.exec(`
+    alter table public.training_sessions add column attendance_planned boolean not null default false;
+    alter table public.training_sessions add column attendance_started_at timestamptz;
+    alter table public.training_results add column direct_faults integer;
+    alter table public.training_results add column variant text;
+    alter table public.training_results add column created_at timestamptz not null default now();
+    alter table private.training_stats_player_aliases add column hidden_from_stats boolean not null default false;
+  `);
   return db;
 }
 async function asUser(db,userId){
@@ -118,6 +131,29 @@ async function rpc(db,name,args){
   return result.rows[0].value;
 }
 const requestId=n=>`aaaaaaaa-0000-4000-8000-${String(n).padStart(12,'0')}`;
+
+test('get_player_training_stats conserve le contrat historique de main',async t=>{
+  const db=await makeCompatibilityDB(t);
+  await db.exec(mainTrainingStatsMigration);
+  await asUser(db,ALICE_USER);
+  const before=await rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:null});
+  await asAdmin(db);
+  await db.exec(personalMigration);
+  const after=await rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:null});
+  const historicalResults=rows=>rows.map(row=>({
+    trained_on:row.trained_on,exercise_id:row.exercise_id,exercise_name:row.exercise_name,
+    measurement_type:row.measurement_type,successes:row.successes,attempts:row.attempts,
+    direct_faults:row.direct_faults,numeric_value:row.numeric_value
+  }));
+  assert.deepEqual({
+    player_name:after.player_name,group_name:after.group_name,
+    attendance:after.attendance,results:historicalResults(after.results)
+  },{
+    player_name:before.player_name,group_name:before.group_name,
+    attendance:before.attendance,results:historicalResults(before.results)
+  });
+  assert.equal(after.personal_results.length,0);
+});
 
 test('CRUD personnel, series multiples, variantes, idempotence et resultats officiels intacts',async t=>{
   const db=await makeDB(t);
@@ -328,6 +364,11 @@ test('changement d’appartenance preserve l’historique et les stats collectiv
   await db.query('update public.coaching_group_players set active=false where group_id=$1 and player_id=$2',[GROUP_A,BOB]);
   const preserved=await db.query('select id from public.training_personal_results where id=$1',[created.result.id]);
   assert.equal(preserved.rows.length,1);
+  const account=await db.query(
+    'select user_id from public.coaching_player_accounts where group_id=$1 and player_id=$2',
+    [GROUP_A,BOB]
+  );
+  assert.deepEqual(account.rows,[{user_id:BOB_USER}]);
 
   await asUser(db,BOB_USER);
   await assert.rejects(rpc(db,'save_my_training_personal_result',{
@@ -339,6 +380,8 @@ test('changement d’appartenance preserve l’historique et les stats collectiv
   assert.equal(ownHistory.personal_results.length,1);
   assert.equal(ownHistory.results.length,0);
   assert.equal(ownHistory.attendance.length,0);
+  await asUser(db,COACH_A);
+  await assert.rejects(rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:BOB}),{code:'42501'});
 
   await asAdmin(db);
   await db.query('update public.coaching_group_players set active=true where group_id=$1 and player_id=$2',[GROUP_A,BOB]);
@@ -353,4 +396,28 @@ test('changement d’appartenance preserve l’historique et les stats collectiv
   assert.doesNotMatch(personalMigration,/delete\s+from\s+public\.training_results/i);
   const statistics=fs.readFileSync(path.join(root,'js/shared/statistics.js'),'utf8');
   assert.doesNotMatch(statistics,/training_personal_results|personal_results/);
+});
+
+test('suppression de l’appartenance conserve l’accès joueur à son historique personnel',async t=>{
+  const db=await makeDB(t);
+  await asUser(db,BOB_USER);
+  const created=await rpc(db,'save_my_training_personal_result',{
+    p_group_id:GROUP_A,p_result_id:null,p_exercise_id:EX_COUNTS,p_trained_on:'2026-11-21',
+    p_variant:null,p_successes:4,p_attempts:5,p_direct_faults:0,p_numeric_value:null,
+    p_note:null,p_client_request_id:requestId(40),p_expected_version:null
+  });
+  await asAdmin(db);
+  await db.query('delete from public.coaching_group_players where group_id=$1 and player_id=$2',[GROUP_A,BOB]);
+  const account=await db.query(
+    'select user_id from public.coaching_player_accounts where group_id=$1 and player_id=$2',
+    [GROUP_A,BOB]
+  );
+  assert.deepEqual(account.rows,[{user_id:BOB_USER}]);
+  await asUser(db,BOB_USER);
+  const ownHistory=await rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:null});
+  assert.equal(ownHistory.personal_results[0].id,created.result.id);
+  assert.deepEqual(ownHistory.results,[]);
+  assert.deepEqual(ownHistory.attendance,[]);
+  await asUser(db,COACH_A);
+  await assert.rejects(rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:BOB}),{code:'42501'});
 });

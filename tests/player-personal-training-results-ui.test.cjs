@@ -172,9 +172,17 @@ test('saisie mobile, validation, anti-double-soumission, modification et suppres
   page.get('#openPersonalForm').onclick();
   const form=page.get('#personalResultForm');
   assert.equal(typeof form.onsubmit,'function');
+  page.get('#personalCancel').onclick();
+  assert.doesNotMatch(page.content.innerHTML,/id="personalResultForm"/);
+  page.get('#openPersonalForm').onclick();
   const today=(()=>{const date=new Date();return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`})();
   assert.match(page.content.innerHTML,new RegExp(`id="personalDate" type="date" value="${today}"`));
 
+  page.get('#personalVariant').value='A';
+  page.get('#personalExercise').value=EX_SPEED;
+  page.get('#personalExercise').onchange();
+  assert.equal(page.get('#personalVariant').value,'');
+  assert.equal(page.get('#personalVariantOptions').innerHTML,'');
   page.get('#personalExercise').value=EX_PASSES;
   page.get('#personalDate').value='2026-11-22';
   page.get('#personalVariant').value='A';
@@ -182,6 +190,7 @@ test('saisie mobile, validation, anti-double-soumission, modification et suppres
   page.get('#personalAttempts').value='5';
   page.get('#personalDirectFaults').value='0';
   page.get('#personalNote').value='Essai';
+  page.get('#personalExercise').onchange();
   page.get('#content')._lastButtons['[data-training-filter]']
     .find(button=>button.dataset.trainingFilter==='group').onclick();
   assert.match(page.content.innerHTML,/value="2026-11-22"/);
@@ -220,6 +229,11 @@ test('saisie mobile, validation, anti-double-soumission, modification et suppres
     p_note:'Essai',p_client_request_id:saveCall.args.p_client_request_id,p_expected_version:null
   });
   assert.match(saveCall.args.p_client_request_id,/^[0-9a-f-]{36}$/);
+  const filterDuringSave=page.get('#content')._lastButtons['[data-training-filter]']
+    .find(button=>button.dataset.trainingFilter==='personal');
+  filterDuringSave.onclick();
+  assert.match(page.content.innerHTML,/id="personalResultForm"/);
+  assert.match(page.content.innerHTML,/class="trainingFilter active"[^>]*data-training-filter="all"/);
   await form.onsubmit({preventDefault(){}});
   assert.equal(page.calls.filter(call=>call.name==='save_my_training_personal_result').length,1);
   assert.equal(page.get('#personalSubmit').disabled,true);
@@ -240,6 +254,11 @@ test('saisie mobile, validation, anti-double-soumission, modification et suppres
   assert.match(page.content.innerHTML,/value="2026-11-22"/);
   assert.match(page.content.innerHTML,/id="personalNote"[^>]*>Essai<\/textarea>/);
   page.get('#personalSuccesses').value='6';
+  page.get('#content')._lastButtons['[data-training-filter]']
+    .find(button=>button.dataset.trainingFilter==='group').onclick();
+  assert.match(page.content.innerHTML,/value="6"/);
+  page.get('#content')._lastButtons['[data-training-filter]']
+    .find(button=>button.dataset.trainingFilter==='all').onclick();
   saveResolve=null;
   const editForm=page.get('#personalResultForm');
   const editPromise=editForm.onsubmit({preventDefault(){}});

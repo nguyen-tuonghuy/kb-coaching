@@ -20,7 +20,7 @@ function returnToIndexWithoutReload(){
 }
 
 
-const state={user:null,accesses:[],matchStatsGroups:[],groupId:null,playerId:null,playerName:'',groupName:'',isCoach:false,matches:[],selected:[],scope:'all',restartLocation:'all',request:0,trainingData:null,trainingExercises:[],trainingFilter:'all',trainingExercise:null,personalEditing:null,personalBusy:false,personalRequestId:null,personalFormOpen:false,personalDraft:null};
+const state={user:null,accesses:[],matchStatsGroups:[],groupId:null,playerId:null,playerName:'',groupName:'',isCoach:false,matches:[],selected:[],scope:'all',restartLocation:'all',request:0,trainingData:null,trainingExercises:[],trainingFilter:'all',trainingExercise:null,personalEditing:null,personalEditingOriginal:null,personalBusy:false,personalRequestId:null,personalFormOpen:false,personalDraft:null,personalRenderedExercise:null};
 
 function err(e){return e?.message||String(e)||'Erreur'}
 function formatDateShort(v){if(!v)return'';try{return new Date(v+'T12:00:00').toLocaleDateString('fr-FR',{day:'2-digit',month:'2-digit',year:'2-digit'})}catch{return String(v)}}
@@ -323,9 +323,9 @@ function personalFormHtml(exercises){
   const exercise=exercises.find(ex=>ex.id===selectedExercise)||exercises[0];
   const values=editing&&editing.exercise_id===exercise?.id?editing:
     (draft&&draft.exercise_id===exercise?.id?draft:{});
+  state.personalRenderedExercise=selectedExercise;
   const options=exercises.map(ex=>`<option value="${esc(ex.id)}"${ex.id===selectedExercise?' selected':''}>${esc(ex.name)}</option>`).join('');
-  const variants=[...new Set(trainingRows(state.trainingData||{}).filter(row=>row.exercise_id===selectedExercise)
-    .map(row=>normalizedVariant(row.variant)).filter(Boolean))];
+  const variants=personalVariantOptions(selectedExercise);
   return `<section class="trainingPersonalEntry" aria-labelledby="personalResultTitle">
     <h2 id="personalResultTitle">${editing?'Modifier un résultat personnel':'Ajouter un résultat personnel'}</h2>
     <p class="small">Tes résultats personnels restent séparés des entraînements officiels du groupe et n’alimentent jamais les statistiques collectives.</p>
@@ -337,7 +337,7 @@ function personalFormHtml(exercises){
       <div class="field"><label for="personalNote">Commentaire (facultatif)</label><textarea id="personalNote" rows="2" maxlength="2000">${esc((editing?.note??draft?.note)||'')}</textarea></div>
       <div class="trainingPersonalActions">
         <button type="submit" class="primary" id="personalSubmit">${editing?'Enregistrer les modifications':'Enregistrer mon résultat'}</button>
-        ${editing?'<button type="button" id="personalCancel">Annuler</button>':''}
+        <button type="button" id="personalCancel">Annuler</button>
         <span class="small" id="personalStatus" role="status"></span>
       </div>
     </form>
@@ -366,7 +366,7 @@ function renderSelectedTrainingExercise(groups,optionValue){
   bindTrainingHistoryActions(canManage);
 }
 function renderTraining(data){
-  if(!state.personalBusy&&!state.personalEditing)capturePersonalDraft();
+  if(!state.personalBusy)capturePersonalDraft();
   state.trainingData=data;
   const attendance=(data.attendance||[]).filter(a=>a.present!=null);
   const present=attendance.filter(a=>a.present);
@@ -396,6 +396,7 @@ function renderTraining(data){
   </div>`;
   qsa('[data-training-filter]').forEach(button=>{
     button.onclick=()=>{
+      if(state.personalBusy)return;
       if(state.trainingFilter===button.dataset.trainingFilter)return;
       state.trainingFilter=button.dataset.trainingFilter;
       state.trainingExercise=null;
@@ -411,10 +412,23 @@ function renderTraining(data){
     if(exerciseSelect){
       exerciseSelect.onchange=()=>{
         capturePersonalDraft();
-        state.personalDraft={...(state.personalDraft||{}),exercise_id:exerciseSelect.value};
+        const previousExercise=state.personalRenderedExercise;
+        const changedExercise=previousExercise&&previousExercise!==exerciseSelect.value;
+        const nextValues={...(state.personalDraft||{}),exercise_id:exerciseSelect.value,
+          ...(changedExercise?{variant:''}:{})};
+        if(state.personalEditing){
+          state.personalEditing={...state.personalEditing,exercise_id:exerciseSelect.value,
+            ...(changedExercise?{variant:''}:{})};
+        }else{
+          state.personalDraft=nextValues;
+        }
         const exercise=state.trainingExercises.find(ex=>ex.id===exerciseSelect.value);
         const fields=$('#personalMeasurementFields');
-        if(fields)fields.innerHTML=personalMeasurementFieldsHtml(exercise,state.personalDraft||{});
+        if(fields)fields.innerHTML=personalMeasurementFieldsHtml(exercise,state.personalEditing||state.personalDraft||{});
+        const variant=$('#personalVariant');
+        if(variant&&changedExercise)variant.value='';
+        const options=$('#personalVariantOptions');
+        if(options)options.innerHTML=personalVariantOptions(exerciseSelect.value).map(value=>`<option value="${esc(value)}"></option>`).join('');
         state.personalRequestId=null;
       };
     }
@@ -429,11 +443,7 @@ function renderTraining(data){
     const cancel=$('#personalCancel');
     if(cancel){
       cancel.onclick=()=>{
-        state.personalEditing=null;
-        state.personalRequestId=null;
-        state.personalDraft=null;
-        state.personalFormOpen=false;
-        renderTraining(state.trainingData);
+        closePersonalForm();
       };
     }
   }
@@ -458,17 +468,18 @@ function setPersonalBusy(busy){
   if(submit)submit.disabled=busy;
   const cancel=$('#personalCancel');
   if(cancel)cancel.disabled=busy;
+  qsa('[data-training-filter],#trainingExercise').forEach(control=>{control.disabled=busy});
 }
 function setPersonalStatus(message){
   const status=$('#personalStatus');
   if(status)status.textContent=message;
 }
 function capturePersonalDraft(){
-  if(state.personalBusy||state.personalEditing||!$('#personalResultForm'))return;
+  if(state.personalBusy||!$('#personalResultForm'))return;
   const exerciseId=$('#personalExercise')?.value;
   if(!exerciseId)return;
   const counts=state.trainingExercises.find(ex=>ex.id===exerciseId)?.measurement_type==='success_attempts';
-  state.personalDraft={
+  const values={
     exercise_id:exerciseId,
     variant:$('#personalVariant')?.value||'',
     trained_on:$('#personalDate')?.value||localDateValue(),
@@ -479,6 +490,36 @@ function capturePersonalDraft(){
       direct_faults:$('#personalDirectFaults')?.value||''
     }:{numeric_value:$('#personalValue')?.value||''})
   };
+  if(state.personalEditing)state.personalEditing={...state.personalEditing,...values};
+  else state.personalDraft=values;
+}
+function personalVariantOptions(exerciseId){
+  return [...new Set(trainingRows(state.trainingData||{}).filter(row=>row.exercise_id===exerciseId)
+    .map(row=>normalizedVariant(row.variant)).filter(Boolean))];
+}
+function personalFormDirty(){
+  capturePersonalDraft();
+  if(state.personalEditing){
+    const current=state.personalEditing,original=state.personalEditingOriginal||{};
+    return ['exercise_id','trained_on','variant','successes','attempts','direct_faults','numeric_value','note']
+      .some(key=>String(current[key]??'')!==String(original[key]??''));
+  }
+  const draft=state.personalDraft;
+  if(!draft)return false;
+  return ['variant','note','successes','attempts','direct_faults','numeric_value']
+    .some(key=>String(draft[key]??'')!=='')
+    || (draft.trained_on&&draft.trained_on!==localDateValue());
+}
+function closePersonalForm(){
+  if(state.personalBusy)return;
+  if(personalFormDirty()&&!confirmAction('Des saisies personnelles ne sont pas enregistrées. Fermer le formulaire ?'))return;
+  state.personalEditing=null;
+  state.personalEditingOriginal=null;
+  state.personalRequestId=null;
+  state.personalDraft=null;
+  state.personalRenderedExercise=null;
+  state.personalFormOpen=false;
+  renderTraining(state.trainingData);
 }
 function upsertPersonalResult(saved){
   if(!saved?.id||!state.trainingData)return;
@@ -494,6 +535,7 @@ function startEditPersonalResult(id){
   const row=(state.trainingData?.personal_results||[]).find(item=>item.id===id);
   if(!row)return;
   state.personalEditing={...row};
+  state.personalEditingOriginal={...row};
   state.personalFormOpen=true;
   state.personalDraft=null;
   state.personalRequestId=null;
@@ -560,6 +602,7 @@ async function submitPersonalResult(event){
     if(data?.status==='conflict'){
       if(data.result)upsertPersonalResult(data.result);
       state.personalEditing=null;
+      state.personalEditingOriginal=null;
       state.personalRequestId=null;
       renderTraining(state.trainingData);
       setPersonalStatus('Ce résultat a été modifié ailleurs. La version à jour est affichée.');
@@ -567,6 +610,7 @@ async function submitPersonalResult(event){
     }
     if(data?.result)upsertPersonalResult(data.result);
     state.personalEditing=null;
+    state.personalEditingOriginal=null;
     state.personalRequestId=null;
     state.personalDraft=null;
     state.personalFormOpen=true;
@@ -600,12 +644,16 @@ async function deletePersonalResult(id){
     if(data?.status==='conflict'){
       if(data.result)upsertPersonalResult(data.result);
       state.personalEditing=null;
+      state.personalEditingOriginal=null;
       renderTraining(state.trainingData);
       setPersonalStatus('Ce résultat a été modifié ailleurs. La version à jour est affichée.');
       return;
     }
     state.trainingData.personal_results=(state.trainingData.personal_results||[]).filter(item=>item.id!==id);
-    if(state.personalEditing?.id===id)state.personalEditing=null;
+    if(state.personalEditing?.id===id){
+      state.personalEditing=null;
+      state.personalEditingOriginal=null;
+    }
     state.personalRequestId=null;
     state.personalDraft=null;
     state.personalFormOpen=false;
@@ -640,7 +688,7 @@ async function loadGroup(groupId){
   state.groupId=groupId;state.scope='all';state.restartLocation='all';
   state.matches=[];state.selected=[];
   state.trainingData=null;state.trainingExercises=[];state.trainingFilter='all';
-  state.trainingExercise=null;state.personalEditing=null;state.personalBusy=false;state.personalRequestId=null;state.personalFormOpen=false;state.personalDraft=null;
+  state.trainingExercise=null;state.personalEditing=null;state.personalEditingOriginal=null;state.personalBusy=false;state.personalRequestId=null;state.personalFormOpen=false;state.personalDraft=null;state.personalRenderedExercise=null;
   const access=state.accesses.find(a=>a.group_id===groupId);
   updateLinks(groupId,access);
   $('#title').textContent=matchView?'Mes statistiques de match':trainingView?'Mes statistiques d’entraînement':'Mes statistiques';
