@@ -1,6 +1,65 @@
 /* Homepage policies and entry point. Shared implementations live in js/shared. */
 window.KinballCoach.policies.index = (app) => {
 
+// Keep the cards hidden until this session has been granted access by the server.
+// The physical page and each of its RPCs independently check the same permissions.
+let physicalRows = [];
+let physicalRequest = 0;
+function physicalLink(id, href, subtitle) {
+  const card = app.$('#'+id);
+  if (!card) return;
+  if (href) card.href = href;
+  else card.removeAttribute('href');
+  if (subtitle) card.querySelector('span').textContent = subtitle;
+  card.hidden = !href;
+  card.classList.toggle('hidden', !href);
+}
+function syncPhysicalCards() {
+  const trainer = physicalRows.some(row => row.is_trainer);
+  const portal = app.playerPortalState;
+  const group = portal?.groupId;
+  const player = group && !portal.staffPreview && app.playerPortalAccessForGroup(group)?.player_id;
+  const allowed = player && physicalRows.some(row => row.group_id===group && row.player_id===player);
+  physicalLink('physicalHomeCard', trainer ? 'physical.html?view=trainer' :
+    physicalRows.length ? 'physical.html' : null,
+    trainer ? 'Programme et suivi du groupe' : 'Mon Hooper, mes séances et mon journal');
+  physicalLink('playerPortalHomePhysicalCard', allowed ? 'physical.html?group='+encodeURIComponent(group) : null);
+}
+function clearPhysicalCards() {
+  physicalRequest++;
+  physicalRows = [];
+  syncPhysicalCards();
+}
+function refreshPhysicalCards() {
+  clearPhysicalCards();
+  const user = app.currentUser?.id, version = app.sessionVersion, request = physicalRequest;
+  if (!user) return;
+  app.runStartupBackground('préparation physique', async () => {
+    const {data,error} = await app.db.rpc('physical_access');
+    if (error || request!==physicalRequest || version!==app.sessionVersion || user!==app.currentUser?.id) return;
+    physicalRows = (data || []).filter(r => r.group_id && (r.is_trainer || r.player_id));
+    syncPhysicalCards();
+  });
+}
+const secondary = app.startSecondaryStartupTasks;
+app.startSecondaryStartupTasks = () => {
+  secondary();
+  refreshPhysicalCards();
+};
+const reset = app.resetAccountCaches;
+app.resetAccountCaches = () => {
+  reset();
+  clearPhysicalCards();
+};
+const identity = app.refreshPlayerPortalIdentity;
+app.refreshPlayerPortalIdentity = () => {
+  identity();
+  syncPhysicalCards();
+};
+window.addEventListener('pageshow', event => {
+  if (event.persisted) refreshPhysicalCards();
+});
+
 app.loadPlayerPortalConversation = async function loadPlayerPortalConversation({initial=false,forceBottom=false}={}){
   const groupId=app.playerPortalState.groupId,playerId=app.playerPortalTargetPlayerId();
   const box=app.$('#playerPortalConversationList');

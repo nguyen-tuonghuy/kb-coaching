@@ -1,0 +1,101 @@
+*{box-sizing:border-box}
+body{max-width:980px;margin:auto;padding:16px;line-height:1.45;overflow-wrap:anywhere}
+.physicalRow{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1,h2,h3{color:var(--brand-navy);line-height:1.2}
+h1{font-size:clamp(22px,4vw,30px)}
+h2{font-size:19px;margin:0 0 12px}
+h3{font-size:16px;margin:10px 0}
+p{margin:8px 0 12px}
+p:empty{margin:0}
+.panel{padding:16px;margin:12px 0;min-width:0}
+label{display:block;font-weight:650;font-size:14px;min-width:0}
+label :is(input,select){display:block;width:100%;margin-top:5px;font-weight:400}
+input,select,button,.backNav{max-width:100%;min-width:0;font:inherit;min-height:44px;padding:9px 12px}
+button,.backNav{font-size:14px;font-weight:650;cursor:pointer;text-decoration:none}
+.backNav{display:inline-flex;align-items:center;border:1px solid var(--line)}
+button:disabled{opacity:.55;cursor:default}
+#navigation .physicalRow{margin-top:10px;align-items:center}
+#weekPicker .physicalRow:last-child{align-items:flex-end}
+#period{font-size:14px;flex:1;text-align:center}
+.physicalGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start}
+.physicalGrid>.panel{margin:0}
+.physicalList{list-style:none;padding:0;margin:0}
+.physicalList li,.playerReport{padding:12px 0;border-top:1px solid var(--line)}
+.physicalList li:first-child{border-top:0}
+.physicalList li>*{margin-bottom:4px}
+.physicalList button{width:100%;display:grid;gap:4px;text-align:left}
+.physicalInfo{font-size:14px;color:var(--neutral-text);font-weight:450}
+.pilotToggle{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
+.pilotToggle input[type=checkbox]{width:20px;height:20px;min-height:20px;margin:0;flex-shrink:0}
+.physicalDone{color:var(--success-text)}
+summary{cursor:pointer;font-weight:650;padding:10px 0}
+dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-panel);width:min(520px,96%);max-height:92dvh;overflow:auto;padding:18px}
+dialog::backdrop{background:rgb(11 49 91 / 55%)}
+dialog h2{flex:1;margin:0}
+dialog form{margin-top:14px;display:grid;gap:12px}
+dialog .physicalRow label{flex:1 1 130px}
+dialog details{border-bottom:1px solid var(--line)}
+dialog ol,dialog ul{padding-left:22px}
+.physicalTimer{border-radius:var(--radius-card);padding:14px;margin-top:12px;background:var(--brand-navy);color:white;text-align:center}
+.physicalTimer output{display:block;font-size:42px;font-variant-numeric:tabular-nums}
+.physicalTimer .physicalRow{justify-content:center}
+@media(max-width:660px){
+  body{padding:10px}
+  .physicalGrid{grid-template-columns:minmax(0,1fr)}
+  .panel,dialog{padding:12px}
+  input,select{font-size:16px}
+}
+header.panel{margin-top:0;padding:8px 10px}
+.physicalQuickAdd{width:100%;margin-bottom:12px}
+.physicalScale{margin:0;padding:0;border:0;min-width:0}
+.physicalScale legend{padding:0;font-weight:700}
+.scaleChoices{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;margin-top:4px}
+.scaleChoices label{position:relative}
+.scaleChoices input{position:absolute;inset:0;opacity:0;margin:0;padding:0;height:100%;width:100%;cursor:pointer}
+.scaleChoices span{display:grid;place-items:center;min-height:44px;border:1px solid var(--line);border-radius:var(--radius-control)}
+.scaleChoices input:checked+span{background:var(--primary);border-color:var(--primary);color:white;font-weight:900;text-decoration:underline}
+.scaleChoices input:focus-visible+span{outline:2px solid var(--brand-navy);outline-offset:1px}
+
+.restDay{padding:8px 0;border-top:1px solid var(--line);font-size:14px}
+.restDay button[aria-pressed=true]{color:var(--success-text)}
+.metricTabs,.historyFilters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.metricTabs button{padding-inline:4px}
+.comparison article{border-top:1px solid var(--line);padding:12px 0}
+.comparison article:last-child{padding-bottom:0}
+.comparison .physicalRow{justify-content:flex-start}
+.metricList{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));margin:8px 0 0;gap:8px;font-variant-numeric:tabular-nums}
+.metricList dt{font-size:13px;color:var(--neutral-text);line-height:1.2}
+.metricList dd{margin:0;color:var(--brand-navy);font-weight:700}
+.metricList div{display:flex;flex-direction:column;justify-content:space-between}
+.missingDays,.metricHelp{font-size:14px;color:var(--neutral-text)}
+.metricHelp{margin-top:12px;border-top:1px solid var(--line)}
+#metricChart{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#metricChart figure{margin:0;background:var(--bg);border-radius:var(--radius-card);padding:10px 4px;min-width:0}
+#metricChart figcaption{font-size:14px;font-weight:700;color:var(--brand-navy)}
+#metricChart :is(figcaption,p){margin-inline:8px}
+#metricChart svg{display:block;width:100%;color:var(--brand-blue)}
+#metricChart figure+figure svg{color:var(--success)}
+#metricChart text{font:12px system-ui;fill:var(--neutral-text)}
+.metricScroll{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius-card)}
+.metricScroll table{text-align:right;width:100%;font-size:14px;border-spacing:0;font-variant-numeric:tabular-nums}
+.metricScroll :is(td,th,caption){padding:8px;border-bottom:1px solid var(--line);white-space:nowrap;overflow-wrap:normal}
+.metricScroll caption{text-align:left;font-weight:700;color:var(--brand-navy);white-space:normal;overflow-wrap:anywhere;max-width:65vw}
+.metricScroll th{background:var(--bg)}
+.metricScroll th:first-child{position:sticky;left:0;text-align:left}
+@media(max-width:850px){
+  .metricList{grid-template-columns:repeat(4,minmax(0,1fr))}
+}
+@media(max-width:700px){
+  .historyFilters{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .historyFilters label:first-child{grid-column:1/-1}
+  .historyFilters select{padding-inline:4px}
+  #metricChart{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:450px){
+  .metricList{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .metricList div{border-left:2px solid var(--line);padding-left:6px}
+  .metricList dd{font-size:14px}
+}
+.comparisonFilters{margin:10px 0}
+.comparisonFilters label:last-child{display:flex;align-items:center;gap:8px;cursor:pointer;min-height:44px}
+.comparisonFilters input[type=checkbox]{width:20px;height:20px;min-height:20px;margin:0;flex-shrink:0}
