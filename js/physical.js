@@ -26,6 +26,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
   const volume = rows => rows.reduce((total, row) => total + Number(row.minutes), 0);
   const charge = rows => rows.reduce((total, row) => total + row.minutes * row.rpe, 0);
   let db, userId, accesses = [], access, week, tasks = [], selected = today(), start = monday(selected);
+  let dashboard = null, restDays = null, preferences = {};
   let request = 0, saving = false, interval, disconnected = false;
 
   function notice(message, error=false) {
@@ -37,6 +38,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
     disconnected = true;
     request++;
     week = null;
+    dashboard = restDays = null;
     tasks = [];
     access = null;
     accesses = [];
@@ -98,11 +100,14 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
     const token = ++request;
     if (!$('access').value) return;
     $('weekPicker').hidden = false;
-    access = accesses[Number($('access').value)];
+    const target = accesses[Number($('access').value)];
+    if (access !== target) preferences = {};
+    access = target;
     $('home').href = access.is_trainer ? 'index.html' : 'index.html#player-home';
     selected = date;
     start = monday(date);
     week = null;
+    dashboard = restDays = null;
     tasks = [];
     $('view').replaceChildren();
     $('date').value = date;
@@ -118,7 +123,20 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       if (token !== request) return;
       week = result;
       tasks = window.PhysicalPrograms.list(start, week.plan?.start_day ?? null, week.plan?.cycle_day ?? null);
-      render();
+      if (access.is_trainer) {
+        $('view').innerHTML = '<div id="monitor"></div><div id="dailyContent">'+trainerView()+'</div>';
+        if (window.PhysicalDashboard && window.PhysicalMetrics) {
+          dashboard = window.PhysicalDashboard.mount({
+            root:$('monitor'), daily:$('dailyContent'), start, groupId:access.group_id,
+            players:week.players, preferences, rpc, esc, fmt, today, dayLabel
+          });
+        } else {
+          $('monitor').textContent = 'Historique indisponible. Recharge la page pour réessayer.';
+        }
+      } else {
+        $('view').innerHTML = playerView();
+        if (start <= today()) loadRestDays();
+      }
       notice(success);
       if (success) $('notice').focus();
     } catch {
@@ -173,6 +191,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       <p class="physicalInfo">Tes réponses et ton journal sont visibles par les préparateurs autorisés de ce groupe.</p>
     </section>
     ${start <= now ? '<button class="physicalQuickAdd" data-add>＋ Activité libre</button>' : ''}
+    ${start <= now ? '<details class="panel"><summary>Jours de repos</summary><div id="restDays" role="status"></div></details>' : ''}
     <div class="physicalGrid">${programmeCard()}
       <section class="panel"><h2>Mon journal</h2><p>${totals(own)}</p>
         ${start <= now ? '<button class="primary" data-add>＋ Ajouter une activité</button>' : ''}
@@ -185,12 +204,12 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
   }
 
   function trainerView() {
-    const players = week.players.map(player => {
+    const players = week.players.map((player,i) => {
       const h = week.hoopers.find(row => row.player_id === player.player_id && row.day === selected);
       const rows = week.activities.filter(row => row.player_id === player.player_id);
       const daily = rows.filter(row => row.day === selected);
       return `<article class="playerReport"><h3>${esc(player.player_name)}</h3>${hooperSummary(h)}
-        <p>${totals(daily)}</p>
+        <p data-daily-total="${i}">${totals(daily)}</p>
         <ul class="physicalList">${daily.map(row => '<li>'+activitySummary(row)+'</li>').join('')}</ul>
         <p class="physicalInfo">Semaine · ${totals(rows)}</p></article>`;
     }).join('');
@@ -209,8 +228,36 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
         ${programmeCard()}</div></div>`;
   }
 
-  function render() {
-    $('view').innerHTML = access.is_trainer ? trainerView() : playerView();
+  async function loadRestDays() {
+    const target = $('restDays');
+    target.textContent = 'Lecture des jours de repos…';
+    try {
+      const days = await rpc('physical_rests', {
+        p_group_id:access.group_id, p_player_id:access.player_id, p_start:start
+      });
+      if (!target.isConnected) return;
+      restDays = new Set(days);
+      const now = today();
+      target.innerHTML = '<p>Déclare les journées sans activité pour compléter le suivi de la semaine.</p>' +
+        Array.from({length:7}, (_,i) => {
+          const day = shift(start,i);
+          if (day > now) return '';
+          const done = week.activities.some(row => row.day === day);
+          return `<div class="physicalRow restDay"><span>${dayLabel(day)}</span>${done ? '<strong>Activité</strong>' :
+            `<button data-rest="${day}" aria-pressed="${restDays.has(day)}" aria-label="Repos le ${dayLabel(day)}">${restDays.has(day) ? 'Repos · retirer' : 'Déclarer le repos'}</button>`}</div>`;
+        }).join('');
+    } catch {
+      if (target.isConnected) target.innerHTML = 'Repos indisponibles. <button data-retry-rest>Réessayer</button>';
+    }
+  }
+
+  function restForm(day) {
+    const mark = !restDays.has(day);
+    show(mark ? 'Déclarer un repos' : 'Retirer le repos',
+      `<p>${dayLabel(day)} · ${esc(access.player_name)}</p>
+      <p>${mark ? 'Cette journée comptera pour zéro dans la charge hebdomadaire.' : 'Cette journée sera à renseigner dans le journal.'}</p>
+      <form id="entry"><button class="primary">Confirmer</button></form>`,
+      () => save('physical_set_rest', {p_day:day,p_rest:mark}, mark ? 'Repos enregistré.' : 'Repos retiré.'));
   }
 
   function show(title, html, submit) {
@@ -241,6 +288,9 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
         $('error').textContent = error?.code === '23505' ?
           'Cette séance est déjà renseignée. Actualise la semaine et modifie la ligne du journal.' :
           'Enregistrement non confirmé. Vérifie la connexion et les données du journal avant de réessayer.';
+        if (error?.code === '23514' && ['physical_set_rest','physical_save_activity'].includes(name)) {
+          $('error').textContent = 'Vérifie les champs et actualise la semaine. Une activité et un repos ne peuvent pas coexister le même jour.';
+        }
         controls.forEach(el => { el.disabled = false; });
         $('error').scrollIntoView({block:'nearest'});
       }
@@ -361,6 +411,10 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
         <button class="primary">Enregistrer la séance</button>
         ${row ? '<button type="button" class="dangerAction" id="remove">Supprimer cette activité</button>' : ''}
       </form>`, values => {
+      if (restDays?.has(values.day)) {
+        $('error').textContent = 'Retire d’abord le repos de ce jour dans « Jours de repos ».';
+        return;
+      }
       if (!values.activity.trim()) {
         $('error').textContent = 'Précise le nom de l’activité.';
         return;
@@ -385,6 +439,10 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       if (task) activityForm(task, week.activities.find(r => r.task === task.id && r.player_id === access.player_id));
     } else if (access.is_trainer) {
       if ('plan' in data) planForm();
+    } else if ('rest' in data && restDays) {
+      restForm(data.rest);
+    } else if ('retryRest' in data) {
+      loadRestDays();
     } else if ('edit' in data) {
       const row = week.activities[+data.edit];
       if (row?.player_id === access.player_id) activityForm(tasks.find(t => t.id === row.task), row);
@@ -396,7 +454,8 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
     if (e.target.id === 'day' && week && access.is_trainer) {
       selected = e.target.value;
       $('date').value = selected;
-      render();
+      $('dailyContent').innerHTML = trainerView();
+      dashboard?.updateDay();
       $('day').focus();
     }
   };
