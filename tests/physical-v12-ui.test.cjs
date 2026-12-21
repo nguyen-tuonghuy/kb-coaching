@@ -38,6 +38,7 @@ test('V1.2 · comparaison Hooper, navigation concurrente, choix de séance et le
 
       const questionnaire={player_id:'self',day:now,sleep:3,stress:5,fatigue:6,soreness:2};
       const activity={A:[],B:[]};
+      window.setActivityStatus=status=>{activity.B.forEach(row=>{row.status=status;});};
       window.calls=[];
       window.supabase = {createClient:() => ({
         auth:{
@@ -98,18 +99,28 @@ test('V1.2 · comparaison Hooper, navigation concurrente, choix de séance et le
     assert.deepEqual(baselineRequest,{p_group_id:'B',p_player_id:'self',p_day:currentDay});
     await page.click('[data-task="0"]');
     assert.match(await page.innerText('#fields'),/pas encore d’adaptation automatique/);
-    assert.equal(await page.locator('[name=status] option[value=done]').innerText(),'Séance initiale');
-    await page.selectOption('[name=status]','adapted');
+    assert.equal(await page.locator('[name=status]').count(),0);
+    assert.equal(await page.getByText('Séance effectuée',{exact:false}).count(),0);
     await page.fill('[name=minutes]','25');
     await page.fill('[name=rpe]','4');
     await page.click('#entry button.primary');
-    await page.waitForSelector('[data-edit]');
-    assert.equal(await page.evaluate(()=>calls.find(c=>c.name==='physical_save_activity').p.p_status),'adapted');
-    await page.click('[data-edit]');
-    await page.selectOption('[name=status]','done');
-    await page.click('#entry button.primary');
+    await page.waitForSelector('dialog',{state:'hidden'});
     await page.waitForSelector('[data-edit]');
     assert.equal(await page.evaluate(()=>calls.filter(c=>c.name==='physical_save_activity').at(-1).p.p_status),'done');
+    for (const status of ['adapted','substituted']) {
+      await page.evaluate(status=>window.setActivityStatus(status),status);
+      const loads=await page.evaluate(()=>calls.filter(c=>c.name==='physical_week').length);
+      await page.click('#today');
+      await page.waitForFunction(n=>calls.filter(c=>c.name==='physical_week').length>n,loads);
+      await page.waitForSelector('[data-edit]');
+      await page.click('[data-edit]');
+      assert.equal(await page.locator('[name=status]').count(),0);
+      await page.fill('[name=minutes]','26');
+      await page.click('#entry button.primary');
+      await page.waitForSelector('dialog',{state:'hidden'});
+      await page.waitForSelector('[data-edit]');
+      assert.equal(await page.evaluate(()=>calls.filter(c=>c.name==='physical_save_activity').at(-1).p.p_status),status);
+    }
     await page.selectOption('#access','0');
     await page.waitForFunction(()=>calls.filter(c=>c.name==='physical_hooper_baseline'&&c.p.p_group_id==='A').length===2);
     await page.evaluate(()=>{window.advanceDay();window.releaseA();});

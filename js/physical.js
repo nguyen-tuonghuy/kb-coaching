@@ -467,6 +467,8 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
   function activityForm(task, row) {
     const now = today();
     const planned = !!(task || row?.task);
+    // Une modification conserve le statut historique ; une nouvelle saisie reste initiale ou libre.
+    const status = row?.status || (planned ? 'done' : 'free');
     const last = shift(start,6) < now ? shift(start,6) : now;
     const day = row?.day || (selected <= last ? selected : last);
     // Only the static programme module supplies markup. Escape all persisted content.
@@ -482,9 +484,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       <form id="entry">
         <h3>${row ? 'Modifier l’activité' : 'Noter mon activité'}</h3>
         <label>Date<input type="date" name="day" required min="${start}" max="${last}" value="${esc(day)}"></label>
-        ${planned ? `<p class="physicalInfo">Tu peux conserver la séance initiale, ou déclarer une séance adaptée ou remplacée. L’application ne propose pas encore d’adaptation automatique.</p>
-        <label>Séance effectuée<select name="status">${['done','adapted','substituted'].map(k =>
-          `<option value="${k}" ${row?.status===k?'selected':''}>${labels[k]}</option>`).join('')}</select></label>` : ''}
+        ${planned ? '<p class="physicalInfo">L’application ne propose pas encore d’adaptation automatique.</p>' : ''}
         <label>Activité réalisée<input required maxlength="120" name="activity" list="suggestions"
           placeholder="Kin-ball, natation…" value="${esc(row?.name ?? task?.title)}"></label>
         <datalist id="suggestions">${['Kin-ball','Natation','Course','Vélo','Renforcement','Badminton','Marche'].map(n =>
@@ -507,7 +507,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       }
       save('physical_save_activity', {p_id:row?.id ?? null, p_day:values.day, p_name:values.activity.trim(),
         p_minutes:+values.minutes, p_rpe:+values.rpe, p_distance:values.distance === '' ? null : +values.distance,
-        p_task:row?.task ?? task?.id ?? null, p_status:values.status || 'free'});
+        p_task:row?.task ?? task?.id ?? null, p_status:status});
     });
     if (row) $('remove').onclick = () => {
       if (confirm('Supprimer du journal « '+row.name+' » du '+dayLabel(row.day)+' ?'))
