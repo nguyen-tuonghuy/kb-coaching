@@ -8,4 +8,8 @@ Le script classique expose `PhysicalPrograms.list(monday, startDay, cycleDay)`. 
 
 `PhysicalPrograms.reduction(score, rules)` calcule le pourcentage théorique sur un score entier de 4 à 28. Sans activation explicite et deux seuils inclusifs ordonnés `at20` et `at30`, le moteur retourne `null`. Aucun seuil réel n’est configuré. Les valeurs des tests sont fictives. Avant toute activation, faire confirmer le mode de calcul et les modalités par type de séance. Cette fonction ne réécrit ni les séries ni le journal.
 
+En V1.2, l'approche retenue est une comparaison individuelle aux 14 jours précédents (voir le calcul du suivi hebdomadaire). L'ancien auxiliaire fondé sur un score absolu ne correspond donc pas à la règle métier cible. Il n'est utilisé par aucun écran. Une réduction de volume de 20 % a été demandée pour la fatigue globale modérée, et une réduction d'intensité pour la fatigue centrale. Les seuils de détection, la distinction des deux types de fatigue, la réduction d'intensité par type de séance, le cas de 30 % et la combinaison des règles restent à confirmer.
+
+Le joueur peut déclarer une séance initiale, adaptée par lui-même ou remplacée. Le journal enregistre toujours le statut, la durée et le RPE réellement renseignés. Les prescriptions et chronomètres restent identiques tant qu'aucune règle d'adaptation n'est validée.
+
 Contrôle local sans réseau avec `node --test tests/physical-programs.test.cjs`.

@@ -5,6 +5,7 @@
     fatigue:'Fatigue', form:'Forme', chronic:'Charge chronique', acwr:'ACWR'
   };
   const names = Object.keys(fields);
+  const dailyHooper = {hooper:'Total Hooper',sleep:'Sommeil',stress:'Stress',fatigue:'Fatigue ressentie',soreness:'Courbatures'};
   const tabs = {daily:'Jour', group:'Groupe', history:'Évolution'};
   const ranges = [4,8,12,18];
   const short = d => d.slice(8)+'/'+d.slice(5,7);
@@ -24,7 +25,7 @@
     let data = null, pending = false, failed = false, received = 0;
     const value = n => Number.isFinite(n) ? fmt(n) : '—';
     const name = p => esc(p.player_name || 'Sans nom');
-    root.innerHTML = `<div class="metricTabs" role="group" aria-label="Vue préparateur">
+    root.innerHTML = `<div class="metricTabs" role="group" aria-label="Vue staff">
       ${Object.entries(tabs).map(([k,label]) => `<button data-tab="${k}">${label}</button>`).join('')}
       </div><div class="panel" id="metricContent" hidden></div>`;
     const content = root.querySelector('#metricContent');
@@ -45,6 +46,11 @@
       return missing ? `<details class="missingDays"><summary>À renseigner · journal ${row.missing.length} · Hooper ${row.missingHooper.length}</summary>
         ${row.missing.length ? '<p><b>Journal</b> · '+dates(row.missing)+'</p>' : ''}
         ${row.missingHooper.length ? '<p><b>Hooper</b> · '+dates(row.missingHooper)+'</p>' : ''}</details>` : '';
+    }
+
+    function adherence(row) {
+      const days = row.days.filter(d => !d.future);
+      return days.length ? days.filter(d => d.hooper !== null).length+'/'+days.length : null;
     }
 
     function status(row) {
@@ -80,6 +86,7 @@
           return `<article>
           <div class="physicalRow"><button data-profile="${i}">${name(players[i])} →</button>
             <span class="physicalInfo">Journal · ${status(row)}</span></div>
+          <p>Hooper · ${adherence(row) ? adherence(row)+' questionnaires renseignés' : 'À venir'}</p>
           <dl class="metricList">${names.map(k => `<div><dt>${fields[k]}</dt><dd>${value(row[k])}</dd></div>`).join('')}</dl>
           ${gaps(row)}</article>`;
         }).join('')}</div>${method}`;
@@ -111,15 +118,58 @@
         }).join('')}</svg>`;
     }
 
+    function dailyChart(days,key) {
+      const max = key==='hooper'?28:7;
+      const min = key==='hooper'?4:1;
+      const points = days.map(d => d[key]);
+      const means = days.map(d => d.baseline?.[key]);
+      if (![...points,...means].some(Number.isFinite)) return '<p class="physicalInfo">Aucune valeur disponible pour cette période.</p>';
+      const x = i => 49+254*i/Math.max(1,days.length-1);
+      const y = n => 112-96*(n-min)/(max-min);
+      const label = dailyHooper[key]+' · valeurs quotidiennes et moyenne des 14 jours précédents';
+      const lines = (values,dashed) => {
+        const path = values.map((n,i) => Number.isFinite(n)
+          ? (Number.isFinite(values[i-1])?'L':'M')+x(i)+' '+y(n) : '').join(' ');
+        const dots = values.map((n,i) => Number.isFinite(n)
+          ? `<circle cx="${x(i)}" cy="${y(n)}" r="${days.length>56?1.5:2.5}" stroke="currentColor" stroke-width="1" fill="${dashed?'var(--panel)':'currentColor'}"><title>${dayLabel(days[i].day)} · ${value(n)}${dashed?' · moyenne ('+days[i].baseline.count+'/14)':''}</title></circle>`
+          : '').join('');
+        return `<path d="${path}" fill="none" stroke="currentColor" stroke-width="${dashed?'1.5':'2'}"${dashed?' stroke-dasharray="3 2"':''}/>`+dots;
+      };
+      return `<svg role="img" aria-label="${label}" viewBox="0 0 326 142">
+        ${[max,(max+min)/2,min].map(n=>`<line x1="49" x2="303" y1="${y(n)}" y2="${y(n)}" stroke="var(--line)"/>
+          <text x="44" y="${y(n)+4}" text-anchor="end">${n}</text>`).join('')}
+        ${[0,Math.round((days.length-1)/3),Math.round(2*(days.length-1)/3),days.length-1].map(i=>
+          `<text x="${x(i)}" y="133" text-anchor="middle">${short(days[i].day)}</text>`).join('')}
+        <g class="hooperMean">${lines(means,true)}</g><g class="hooperActual">${lines(points,false)}</g></svg>`;
+    }
+
+    function dailyHistory(series) {
+      const days = series.flatMap(w=>w.days);
+      const elapsed = days.filter(d=>!d.future);
+      const count = elapsed.filter(d=>d.hooper !== null).length;
+      return `<p>Hooper · ${elapsed.length ? count+'/'+elapsed.length+' questionnaires renseignés sur la période.' : 'Période à venir.'}</p>
+        <p class="physicalInfo">Trait plein et points pleins · réponses du jour. Trait pointillé et points creux · moyenne des 14 jours précédents, hormis les jours sans réponse. Une interruption indique une valeur indisponible.</p>
+        <div id="metricChart">${Object.entries(dailyHooper).map(([k,label]) =>
+          `<figure><figcaption>${label}</figcaption>${dailyChart(days,k)}</figure>`).join('')}</div>
+        <div class="metricScroll" tabindex="0" role="region" aria-label="Historique quotidien Hooper">
+          <table><caption>Réponses de ${name(players[index])}</caption><thead><tr><th scope="col">Jour</th>
+            ${Object.values(dailyHooper).map(label=>`<th scope="col">${label} · jour</th><th scope="col">${label} · moyenne (14 j.)</th>`).join('')}
+            <th scope="col">Couverture</th></tr></thead>
+          <tbody>${elapsed.slice().reverse().map(d=>`<tr><th scope="row">${short(d.day)}/${d.day.slice(2,4)}</th>
+            ${Object.keys(dailyHooper).map(k=>`<td>${value(d[k])}</td><td>${value(d.baseline?.[k])}</td>`).join('')}
+            <td>${d.baseline?.count ?? 0}/14</td></tr>`).join('')}</tbody></table>
+        </div>`;
+    }
+
     function history() {
       const series = data[index].slice(-count);
       return `<div class="historyFilters">
         <label>Joueur<select id="metricPlayer">${players.map((p,i) =>
           `<option value="${esc(p.player_id)}" ${i===index?'selected':''}>${name(p)}</option>`).join('')}</select></label>
         <label>Période<select id="metricWeeks">${ranges.map(n => `<option value="${n}" ${n===count?'selected':''}>${n} semaines</option>`).join('')}</select></label>
-        <label>Indicateur<select id="metricKind">${names.map(k => `<option value="${k}" ${k===metric?'selected':''}>${fields[k]}</option>`).join('')}</select></label>
+        <label>Indicateur<select id="metricKind">${[...names,'hooperDaily'].map(k => `<option value="${k}" ${k===metric?'selected':''}>${fields[k] || 'Hooper quotidien'}</option>`).join('')}</select></label>
         </div>
-        <div id="metricChart">${[metric,metric==='hooper'?'charge':'hooper'].map(k =>
+        ${metric==='hooperDaily' ? dailyHistory(series) : `<div id="metricChart">${[metric,metric==='hooper'?'charge':'hooper'].map(k =>
           `<figure><figcaption>${fields[k]}</figcaption>${chart(series,k)}</figure>`).join('')}</div>
         <p class="physicalInfo">Dates du lundi · cercle vide pour une saisie partielle · interruption en l’absence de valeur.</p>
         <div class="metricScroll" tabindex="0" role="region" aria-label="Historique chiffré">
@@ -127,8 +177,8 @@
           ${names.map(k => `<th scope="col">${fields[k]}</th>`).join('')}<th scope="col">Journal</th><th scope="col">Hooper</th></tr></thead>
           <tbody>${series.slice().reverse().map(row => `<tr><th scope="row">${short(row.start)}/${row.start.slice(2,4)}</th>
             ${names.map(k=>`<td>${value(row[k])}</td>`).join('')}<td>${status(row)}</td>
-            <td>${row.days.filter(d => d.hooper != null).length}/7</td></tr>`).join('')}</tbody></table>
-        </div>${method}`;
+            <td>${adherence(row) ?? 'À venir'}</td></tr>`).join('')}</tbody></table>
+        </div>`}${method}`;
     }
 
     function draw() {

@@ -104,3 +104,30 @@ test('Semaines calendaires continues, y compris au changement d’heure et d’a
   assert.equal(series('A', [], sunday, 4, sunday).length, 0);
   assert.equal(series('A', [], monday, 19, sunday).length, 0);
 });
+
+test('Référence Hooper quotidienne sur 14 jours civils antérieurs, composantes et absence', () => {
+  const rows = [
+    row(-15, null, {hooper:28,sleep:7,stress:7,fatigue:7,soreness:7}),
+    row(-14, null, {hooper:10,sleep:1,stress:2,fatigue:3,soreness:4}),
+    row(-1, 0, {rest:true,hooper:14,sleep:2,stress:3,fatigue:4,soreness:5}),
+    row(0, null, {hooper:18,sleep:3,stress:4,fatigue:5,soreness:6}),
+    row(1, null, {hooper:27,sleep:7,stress:7,fatigue:7,soreness:6}),
+    row(-2, null, {player_id:'B',hooper:28,sleep:7,stress:7,fatigue:7,soreness:7})
+  ];
+  const days = weeks(rows,date(0)).at(-1).days;
+  assert.equal(days[0].baseline.count,2);
+  assert.equal(days[0].baseline.hooper,12);
+  for (const [k,v] of Object.entries({sleep:1.5,stress:2.5,fatigue:3.5,soreness:4.5}))
+    assert.equal(days[0].baseline[k],v);
+  assert.equal(days[0].hooper,18);
+  assert.equal(days[0].sleep,3);
+  assert.equal(days[1].hooper,null);
+  assert.equal(days[1].baseline,undefined);
+  const next=weeks(rows,date(1)).at(-1).days[1];
+  assert.equal(next.baseline.count,2);
+  assert.equal(next.baseline.hooper,16);
+  const empty=weeks([],date(0)).at(-1).days[0];
+  assert.equal(empty.baseline.count,0);
+  assert.equal(empty.baseline.sleep,null);
+  assert.equal(empty.baseline.hooper,null);
+});

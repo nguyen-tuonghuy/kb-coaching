@@ -50,6 +50,7 @@ test('Pilote · détail quotidien et historique cohérents, y compris les repos'
       const a = activities.find(matches);
       const h = hoopers.find(matches);
       assert.equal(r.hooper,h ? h.sleep+h.stress+h.fatigue+h.soreness : null);
+      for(const key of ['sleep','stress','fatigue','soreness']) assert.equal(r[key],h?.[key] ?? null);
       assert.equal(r.minutes,a ? a.minutes : r.rest ? 0 : null);
       assert.equal(r.charge,a ? a.minutes*a.rpe : r.rest ? 0 : null);
       if (r.rest) assert.equal(a,undefined);

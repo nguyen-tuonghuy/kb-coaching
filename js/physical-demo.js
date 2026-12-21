@@ -58,7 +58,9 @@
         player_id, day, rest,
         minutes: activity ? activity.minutes : rest ? 0 : null,
         charge: activity ? activity.minutes * activity.rpe : rest ? 0 : null,
-        hooper: h ? h.sleep + h.stress + h.fatigue + h.soreness : null
+        hooper: h ? h.sleep + h.stress + h.fatigue + h.soreness : null,
+        sleep: h?.sleep ?? null, stress: h?.stress ?? null,
+        fatigue: h?.fatigue ?? null, soreness: h?.soreness ?? null
       });
     });
     return rows;
