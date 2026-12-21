@@ -99,3 +99,8 @@ header.panel{margin-top:0;padding:8px 10px}
 .comparisonFilters{margin:10px 0}
 .comparisonFilters label:last-child{display:flex;align-items:center;gap:8px;cursor:pointer;min-height:44px}
 .comparisonFilters input[type=checkbox]{width:20px;height:20px;min-height:20px;margin:0;flex-shrink:0}
+.hooperBaselineTable{width:100%;border-spacing:0;font-size:14px;font-variant-numeric:tabular-nums}
+.hooperBaselineTable :is(th,td){padding:6px;border-bottom:1px solid var(--line);text-align:right}
+.hooperBaselineTable th:first-child{text-align:left}
+#metricChart .hooperActual{color:var(--brand-blue)}
+#metricChart .hooperMean{color:var(--neutral-text)}

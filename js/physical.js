@@ -13,7 +13,8 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
     ['fatigue', 'Fatigue', 'très faible', 'très élevée'],
     ['soreness', 'Courbatures', 'très faibles', 'très fortes']
   ];
-  const labels = { done:'Réalisée', adapted:'Adaptée', substituted:'Remplacée', free:'Activité libre' };
+  const labels = { done:'Séance initiale', adapted:'Séance adaptée', substituted:'Séance remplacée', free:'Activité libre' };
+  const canManagePlan = row => row?.is_trainer && (row.can_manage_plan === true || !('can_manage_plan' in row));
   const today = () => new Intl.DateTimeFormat('sv-SE', { timeZone:'Europe/Paris' }).format(new Date());
   const shift = (date, n) => new Date(Date.parse(date) + n * 86400000).toISOString().slice(0, 10);
   const monday = date => shift(date, -((new Date(date).getUTCDay()+6)%7));
@@ -70,11 +71,11 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       if (disconnected) return;
       accesses = result.filter(row => row.group_id && (row.is_trainer ? !row.player_id : !!row.player_id));
       if (!accesses.length) {
-        notice('Aucun accès joueur ou préparateur physique pour ce compte.');
+        notice('Aucun accès joueur ou entraîneur à la préparation physique pour ce compte.');
         return;
       }
       $('access').innerHTML = '<option value="" disabled>Choisir un groupe</option>'+accesses.map((row,i) =>
-        `<option value="${i}">${row.is_trainer?'Préparateur':esc(row.player_name || 'Joueur')} · ${esc(row.group_name)}</option>`
+        `<option value="${i}">${row.is_trainer?(canManagePlan(row)?'Préparateur':'Entraîneur · consultation'):esc(row.player_name || 'Joueur')} · ${esc(row.group_name)}</option>`
       ).join('');
       const params = new URLSearchParams(location.search);
       const trainer = params.get('view') === 'trainer';
@@ -88,7 +89,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
         $('access').value = '';
         notice(group ? 'Ce groupe est inaccessible. Choisis un autre espace disponible.' :
           eligible.length ? 'Choisis ton groupe pour afficher la semaine.' :
-          'Aucun accès '+(trainer ? 'préparateur' : 'joueur')+' pour ce compte. Choisis un autre espace disponible.');
+          'Aucun accès '+(trainer ? 'entraîneur' : 'joueur')+' pour ce compte. Choisis un autre espace disponible.');
       }
     } catch {
       if (disconnected) return;
@@ -128,7 +129,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       tasks = window.PhysicalPrograms.list(start, week.plan?.start_day ?? null, week.plan?.cycle_day ?? null);
       const pilot = result.pilot === true;
       $('view').innerHTML = pilot ? '<section class="panel"><h2>Groupe pilote</h2>' +
-        '<p class="physicalInfo">Les saisies des joueurs sont enregistrées et visibles par le préparateur.</p>' +
+        '<p class="physicalInfo">Les saisies des joueurs sont enregistrées et visibles par les membres du staff autorisés.</p>' +
         (access.is_trainer && window.PhysicalDemo ?
           '<label class="pilotToggle"><input type="checkbox" id="demoProfiles"> Afficher les profils fictifs « Démo »</label>' +
           '<p class="physicalInfo">Exemples locaux sur 18 semaines, sans écriture dans le journal du groupe.</p>' : '') +
@@ -146,6 +147,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       } else {
         $('view').insertAdjacentHTML('beforeend', playerView());
         if (start <= today()) loadRestDays();
+        if ($('hooperBaseline')) loadHooperBaseline();
       }
       notice(success);
       if (success) $('notice').focus();
@@ -191,6 +193,50 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       title+' '+fmt(row[key])+'/7').join(' · ')}</span></p>`;
   }
 
+  async function loadHooperBaseline() {
+    const target = $('hooperBaseline');
+    const day = today();
+    const token = request;
+    if (!target || !week || access.is_trainer || monday(day) !== start) return;
+    const row = week.hoopers.find(r => r.day === day && r.player_id === access.player_id);
+    if (!row) return;
+    target.textContent = 'Lecture de ta moyenne habituelle…';
+    // Une réponse reçue après minuit ne doit pas comparer la veille au nouveau jour.
+    const stillCurrent = () => {
+      if (token !== request || !target.isConnected) return false;
+      if (today() !== day) {
+        target.innerHTML = 'Le jour a changé. <button data-today>Actualiser le questionnaire du jour</button>';
+        return false;
+      }
+      return true;
+    };
+    try {
+      const baseline = await rpc('physical_hooper_baseline', {
+        p_group_id:access.group_id, p_player_id:access.player_id, p_day:day
+      });
+      if (!stillCurrent()) return;
+      const count = baseline?.count;
+      if (!Number.isInteger(count) || count < 0 || count > 14) throw Error('Moyenne indisponible');
+      const rows = [['hooper','Total',score(row)], ...scales.map(([key,title]) => [key,title,Number(row[key])])];
+      if (!count) {
+        target.textContent = 'Moyenne habituelle indisponible · 0/14 questionnaires sur les 14 jours précédents.';
+        return;
+      }
+      if (!rows.every(([key]) => typeof baseline[key] === 'number' && Number.isFinite(baseline[key]))) {
+        throw Error('Moyenne indisponible');
+      }
+      const delta = n => { const rounded = Math.round(n*100)/100; return (rounded>0?'+':'')+fmt(rounded || 0); };
+      target.innerHTML = `<h3>Comparaison aux 14 jours précédents</h3>
+        <p class="physicalInfo">${count}/14 questionnaires renseignés · aujourd’hui exclu</p>
+        <table class="hooperBaselineTable"><thead><tr><th scope="col">Critère</th><th scope="col">Moyenne</th><th scope="col">Écart du jour</th></tr></thead>
+          <tbody>${rows.map(([key,title,current]) => `<tr><th scope="row">${title}</th>
+            <td>${fmt(baseline[key])}</td><td>${delta(current-baseline[key])}</td></tr>`).join('')}</tbody></table>
+        <p class="physicalInfo">Les écarts sont exprimés en points. Aucun seuil d’adaptation automatique n’est activé.</p>`;
+    } catch {
+      if (stillCurrent()) target.innerHTML = 'Comparaison indisponible. <button data-retry-baseline>Réessayer</button>';
+    }
+  }
+
   function activitySummary(row) {
     return `<strong>${esc(row.name)}</strong>
       <span class="physicalInfo">${esc(labels[row.status])} · ${fmt(row.minutes)} min · RPE ${fmt(row.rpe)}/10${row.distance == null ? '' : ' · '+fmt(row.distance)+' m'} · Charge ${fmt(row.minutes*row.rpe)}</span>`;
@@ -224,7 +270,9 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       <h2>Hooper du matin · ${now.slice(8)}/${now.slice(5,7)}</h2>
       ${current ? hooperSummary(hooper) + '<button class="primary" data-hooper>'+ (hooper ? 'Modifier mes réponses' : 'Remplir le questionnaire')+'</button>' :
         '<button data-today>Revenir à aujourd’hui pour le remplir</button>'}
-      <p class="physicalInfo">Tes réponses et ton journal sont visibles par les préparateurs autorisés de ce groupe.</p>
+      <p>Chaque matin, y compris les jours de repos.</p>
+      ${current && hooper ? '<div id="hooperBaseline" aria-live="polite"></div>' : ''}
+      <p class="physicalInfo">Tes réponses et ton journal sont visibles par le staff autorisé de ce groupe.</p>
     </section>
     ${start <= now ? '<button class="physicalQuickAdd" data-add>＋ Activité libre</button>' : ''}
     ${start <= now ? '<details class="panel"><summary>Jours de repos</summary><div id="restDays" role="status"></div></details>' : ''}
@@ -244,7 +292,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       const h = week.hoopers.find(row => row.player_id === player.player_id && row.day === selected);
       const rows = week.activities.filter(row => row.player_id === player.player_id);
       const daily = rows.filter(row => row.day === selected);
-      return `<article class="playerReport"><h3>${esc(player.player_name)}</h3>${hooperSummary(h)}
+      return `<article class="playerReport"><h3>${esc(player.player_name)}</h3>${selected > today() ? '<p>Hooper · à venir</p>' : hooperSummary(h)}
         <p data-daily-total="${i}">${totals(daily)}</p>
         <ul class="physicalList">${daily.map(row => '<li>'+activitySummary(row)+'</li>').join('')}</ul>
         <p class="physicalInfo">Semaine · ${totals(rows)}</p></article>`;
@@ -260,7 +308,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       <div><section class="panel"><h2>Calendrier du groupe</h2>
         <p>Cardio et frappe · ${week.plan?.start_day ? dayLabel(week.plan.start_day) : 'Non planifiés'}</p>
         <p>Renforcement général · ${week.plan?.cycle_day ? dayLabel(week.plan.cycle_day) : 'Non planifié'}</p>
-        <button data-plan>Régler les dates</button></section>
+        ${canManagePlan(access) ? '<button data-plan>Régler les dates</button>' : '<p class="physicalInfo">Calendrier en lecture seule</p>'}</section>
         ${programmeCard()}</div></div>`;
   }
 
@@ -358,6 +406,7 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
   }
 
   function planForm() {
+    if (!canManagePlan(access)) return;
     const field = (name, title) => `<label>${title}<input type="date" name="${name}"
       value="${esc(week.plan?.[name])}" min="2000-01-03" max="2099-12-31" step="7"></label>`;
     show('Calendrier du groupe', `<p>${esc(access.group_name)}</p>
@@ -433,7 +482,8 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       <form id="entry">
         <h3>${row ? 'Modifier l’activité' : 'Noter mon activité'}</h3>
         <label>Date<input type="date" name="day" required min="${start}" max="${last}" value="${esc(day)}"></label>
-        ${planned ? `<label>Séance<select name="status">${['done','adapted','substituted'].map(k =>
+        ${planned ? `<p class="physicalInfo">Tu peux conserver la séance initiale, ou déclarer une séance adaptée ou remplacée. L’application ne propose pas encore d’adaptation automatique.</p>
+        <label>Séance effectuée<select name="status">${['done','adapted','substituted'].map(k =>
           `<option value="${k}" ${row?.status===k?'selected':''}>${labels[k]}</option>`).join('')}</select></label>` : ''}
         <label>Activité réalisée<input required maxlength="120" name="activity" list="suggestions"
           placeholder="Kin-ball, natation…" value="${esc(row?.name ?? task?.title)}"></label>
@@ -474,11 +524,13 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       const task = tasks[+data.task];
       if (task) activityForm(task, week.activities.find(r => r.task === task.id && r.player_id === access.player_id));
     } else if (access.is_trainer) {
-      if ('plan' in data) planForm();
+      if ('plan' in data && canManagePlan(access)) planForm();
     } else if ('rest' in data && restDays) {
       restForm(data.rest);
     } else if ('retryRest' in data) {
       loadRestDays();
+    } else if ('retryBaseline' in data) {
+      loadHooperBaseline();
     } else if ('edit' in data) {
       const row = week.activities[+data.edit];
       if (row?.player_id === access.player_id) activityForm(tasks.find(t => t.id === row.task), row);

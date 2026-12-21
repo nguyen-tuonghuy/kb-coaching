@@ -5,6 +5,8 @@
   const iso = time => new Date(time).toISOString().slice(0, 10);
   const isDay = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) &&
     Number.isFinite(Date.parse(value)) && iso(Date.parse(value)) === value;
+  const hooperKeys = ['hooper','sleep','stress','fatigue','soreness'];
+  const numberOrNull = n => n == null ? null : Number(n);
   const sum = (rows, key) => rows.reduce((total, row) => total + row[key], 0);
 
   function dayFor(day, row, today) {
@@ -16,7 +18,7 @@
       day, rest, future,
       minutes: rest ? 0 : active ? Number(row.minutes) : null,
       charge: rest ? 0 : active ? Number(row.charge) : null,
-      hooper: row?.hooper == null ? null : Number(row.hooper)
+      ...Object.fromEntries(hooperKeys.map(key => [key, numberOrNull(row?.[key])]))
     };
   }
 
@@ -63,6 +65,20 @@
         return dayFor(day, byDate.get(day), today);
       });
       history.push(summarize(days, history.slice(-3)));
+    }
+    // Trois semaines supplémentaires sont chargées, donc chaque jour affiché
+    // dispose d'une fenêtre civile complète des 14 jours antérieurs.
+    const allDays = history.flatMap(w => w.days);
+    for (let i=21; i<allDays.length; i++) {
+      const current = allDays[i];
+      if (current.future) continue;
+      const previous = allDays.slice(i-14, i);
+      const count = previous.filter(d => d.hooper !== null).length;
+      current.baseline = {count};
+      for (const key of hooperKeys) {
+        const answered = previous.filter(d => d[key] !== null);
+        current.baseline[key] = answered.length ? sum(answered,key) / answered.length : null;
+      }
     }
     return history.slice(3);
   }

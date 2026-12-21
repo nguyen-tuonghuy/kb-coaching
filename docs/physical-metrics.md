@@ -27,3 +27,11 @@ Les calculs conservent leur précision jusqu’à l’affichage. Une valeur indi
 Le script classique expose `PhysicalMetrics.series(playerId, rows, monday, weeks, today)`. Les lignes issues de `physical_history` sont déjà agrégées par joueur et par date. Le résultat est chronologique et se termine par la semaine qui commence à `monday`. Les dates sont au format AAAA-MM-JJ.
 
 Validation locale avec `node --test tests/physical-metrics.test.cjs`.
+
+## Hooper quotidien et référence individuelle
+
+Le joueur est invité à répondre chaque matin, y compris les jours de repos. Après enregistrement, la comparaison affiche le score total et chacun des quatre critères, leurs moyennes sur les 14 jours civils précédents (jour courant exclu), l'écart du jour en points et la couverture de questionnaires. Les jours non renseignés ne sont jamais traités comme des zéros. Si aucune réponse antérieure n'existe, la moyenne n'est pas affichée.
+
+Dans l'espace staff, choisir Évolution puis Hooper quotidien. Les cinq graphiques affichent les réponses quotidiennes et leurs moyennes mobiles sur 14 jours, calculées sur les lignes déjà chargées par l'historique, sans requête par joueur. Le tableau expose aussi les moyennes du score total et des quatre composantes sur les 14 jours précédents, ainsi que leur couverture. Les jours futurs restent vides. Les courbes quotidiennes s'interrompent en l'absence de réponse. Les moyennes mobiles peuvent rester calculables sur des réponses antérieures même si le questionnaire du jour manque.
+
+Le suivi hebdomadaire indique séparément la complétude du journal et le nombre de questionnaires remplis par rapport aux jours civils écoulés, jour courant inclus. Aucune classification de fatigue ou recommandation automatique n'est déduite de ces écarts avant validation des seuils et règles d'adaptation par Thomas.
