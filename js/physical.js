@@ -76,15 +76,18 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       $('access').innerHTML = '<option value="" disabled>Choisir un groupe</option>'+accesses.map((row,i) =>
         `<option value="${i}">${row.is_trainer?'Préparateur':esc(row.player_name || 'Joueur')} · ${esc(row.group_name)}</option>`
       ).join('');
-      const trainer = new URLSearchParams(location.search).get('view') === 'trainer';
-      const eligible = accesses.filter(row => row.is_trainer === trainer);
+      const params = new URLSearchParams(location.search);
+      const trainer = params.get('view') === 'trainer';
+      const group = params.get('group');
+      const eligible = accesses.filter(row => row.is_trainer === trainer && (!group || row.group_id === group));
       $('navigation').hidden = false;
       if (eligible.length === 1) {
         $('access').value = String(accesses.indexOf(eligible[0]));
         await load(selected);
       } else {
         $('access').value = '';
-        notice(eligible.length ? 'Choisis ton groupe pour afficher la semaine.' :
+        notice(group ? 'Ce groupe est inaccessible. Choisis un autre espace disponible.' :
+          eligible.length ? 'Choisis ton groupe pour afficher la semaine.' :
           'Aucun accès '+(trainer ? 'préparateur' : 'joueur')+' pour ce compte. Choisis un autre espace disponible.');
       }
     } catch {
@@ -123,18 +126,25 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       if (token !== request) return;
       week = result;
       tasks = window.PhysicalPrograms.list(start, week.plan?.start_day ?? null, week.plan?.cycle_day ?? null);
+      const pilot = result.pilot === true;
+      $('view').innerHTML = pilot ? '<section class="panel"><h2>Groupe pilote</h2>' +
+        '<p class="physicalInfo">Les saisies des joueurs sont enregistrées et visibles par le préparateur.</p>' +
+        (access.is_trainer && window.PhysicalDemo ?
+          '<label class="pilotToggle"><input type="checkbox" id="demoProfiles"> Afficher les profils fictifs « Démo »</label>' +
+          '<p class="physicalInfo">Exemples locaux sur 18 semaines, sans écriture dans le journal du groupe.</p>' : '') +
+        '</section>' : '';
       if (access.is_trainer) {
-        $('view').innerHTML = '<div id="monitor"></div><div id="dailyContent">'+trainerView()+'</div>';
-        if (window.PhysicalDashboard && window.PhysicalMetrics) {
-          dashboard = window.PhysicalDashboard.mount({
-            root:$('monitor'), daily:$('dailyContent'), start, groupId:access.group_id,
-            players:week.players, preferences, rpc, esc, fmt, today, dayLabel
-          });
-        } else {
-          $('monitor').textContent = 'Historique indisponible. Recharge la page pour réessayer.';
+        const toggle = $('demoProfiles');
+        if (toggle) {
+          toggle.checked = preferences.demo !== false;
+          toggle.onchange = () => {
+            preferences.demo = toggle.checked;
+            renderTrainer(result, toggle.checked);
+          };
         }
+        renderTrainer(result, toggle?.checked);
       } else {
-        $('view').innerHTML = playerView();
+        $('view').insertAdjacentHTML('beforeend', playerView());
         if (start <= today()) loadRestDays();
       }
       notice(success);
@@ -146,6 +156,32 @@ const SUPABASE_KEY='sb_publishable_4pQGJ5DSzMRBuHLrAUb30g_MGZVYvEY';
       notice((success ? success+' ' : '')+'Lecture impossible. Vérifie la connexion et les droits du groupe.', true);
       $('retry').hidden = false;
       $('retry').onclick = () => load(selected);
+    }
+  }
+
+  function renderTrainer(result, demo) {
+    // Keep real data unchanged. The example identifiers never enter a write request.
+    const samples = demo ? window.PhysicalDemo.week(start, today()) : null;
+    week = {...result};
+    if (samples) {
+      for (const key of ['players','hoopers','activities']) week[key] = result[key].concat(samples[key]);
+      if (!preferences.player) preferences.player = samples.players[0]?.player_id;
+    }
+    const readHistory = async (name, args) => {
+      const rows = await rpc(name, args);
+      return samples && name === 'physical_history'
+        ? rows.concat(window.PhysicalDemo.history(args.p_start, args.p_weeks, today())) : rows;
+    };
+    $('monitor')?.remove();
+    $('dailyContent')?.remove();
+    $('view').insertAdjacentHTML('beforeend', '<div id="monitor"></div><div id="dailyContent">'+trainerView()+'</div>');
+    if (window.PhysicalDashboard && window.PhysicalMetrics) {
+      dashboard = window.PhysicalDashboard.mount({
+        root:$('monitor'), daily:$('dailyContent'), start, groupId:access.group_id,
+        players:week.players, preferences, rpc:readHistory, esc, fmt, today, dayLabel
+      });
+    } else {
+      $('monitor').textContent = 'Historique indisponible. Recharge la page pour réessayer.';
     }
   }
 

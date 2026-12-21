@@ -113,10 +113,8 @@ begin
       select e.player_id, e.day, sum(e.minutes) as minutes, sum(e.charge) as charge,
              max(e.hooper) as hooper, bool_or(e.rest) as rest
         from entries e
-        join public.coaching_player_accounts a
-          on a.group_id = p_group_id and a.player_id = e.player_id and a.user_id = e.user_id
-        join public.coaching_group_players gp
-          on gp.group_id = a.group_id and gp.player_id = a.player_id
+        join public.physical_roster(p_group_id) r
+          on r.player_id = e.player_id and r.user_id = e.user_id
        group by e.player_id, e.day
     )
     select coalesce(jsonb_agg(t order by t.player_id, t.day), '[]'::jsonb) from totals t

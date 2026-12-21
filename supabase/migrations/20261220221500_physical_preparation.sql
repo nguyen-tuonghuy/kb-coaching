@@ -1,4 +1,17 @@
--- Private by default. Only a database administrator designates a trainer.
+-- Private by default: missing configuration, disabled group or missing pilot approval deny access.
+create table public.physical_groups (
+  group_id uuid primary key references public.coaching_groups(id) on delete cascade,
+  enabled boolean not null default false,
+  pilot boolean not null default true
+);
+
+create table public.physical_pilot_accounts (
+  group_id uuid not null references public.physical_groups(group_id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  primary key (group_id, user_id)
+);
+
+-- Only a database administrator designates a trainer.
 create table public.physical_trainers (
   group_id uuid not null,
   user_id uuid not null,
@@ -45,12 +58,42 @@ create unique index physical_activity_once on public.physical_activities
   (group_id, player_id, user_id, (day - extract(isodow from day)::int + 1), task)
   where task is not null;
 
+alter table public.physical_groups enable row level security;
+alter table public.physical_pilot_accounts enable row level security;
 alter table public.physical_trainers enable row level security;
 alter table public.physical_plans enable row level security;
 alter table public.physical_hoopers enable row level security;
 alter table public.physical_activities enable row level security;
-revoke all on public.physical_trainers, public.physical_plans,
+revoke all on public.physical_groups, public.physical_pilot_accounts,
+  public.physical_trainers, public.physical_plans,
   public.physical_hoopers, public.physical_activities from public, anon, authenticated;
+
+-- Internal helpers run only with the privileges of the checked RPC that invoked them.
+create function public.physical_allowed(p_group_id uuid, p_user_id uuid)
+returns boolean language sql stable security invoker set search_path = '' as $$
+  select exists (
+    select from public.physical_groups g
+     where g.group_id = p_group_id and g.enabled
+       and (not g.pilot or exists (
+         select from public.physical_pilot_accounts a
+          where a.group_id = g.group_id and a.user_id = p_user_id
+       ))
+  )
+$$;
+
+create function public.physical_roster(p_group_id uuid)
+returns table(player_id uuid, player_name text, user_id uuid)
+language sql stable security invoker set search_path = '' as $$
+  select a.player_id, p.display_name, a.user_id
+    from public.coaching_player_accounts a
+    join public.coaching_group_players gp using (group_id, player_id)
+    join public.players p on p.id = a.player_id
+   where a.group_id = p_group_id and gp.active and p.active
+     and public.physical_allowed(a.group_id, a.user_id)
+$$;
+
+revoke all on function public.physical_allowed(uuid,uuid), public.physical_roster(uuid)
+  from public, anon, authenticated;
 
 create function public.physical_access()
 returns table(group_id uuid, group_name text, player_id uuid, player_name text, is_trainer boolean)
@@ -60,13 +103,14 @@ language sql stable security definer set search_path = '' as $$
     join public.coaching_group_players gp using (group_id, player_id)
     join public.coaching_groups g on g.id = a.group_id
     join public.players p on p.id = a.player_id
-   where a.user_id = auth.uid()
+   where a.user_id = auth.uid() and gp.active and p.active
+     and public.physical_allowed(a.group_id, a.user_id)
   union all
   select t.group_id, g.name, null::uuid, null::text, true
     from public.physical_trainers t
     join public.coaching_group_coaches c using (group_id, user_id)
     join public.coaching_groups g on g.id = t.group_id
-   where t.user_id = auth.uid()
+   where t.user_id = auth.uid() and public.physical_allowed(t.group_id, t.user_id)
 $$;
 
 create function public.physical_week(p_group_id uuid, p_player_id uuid, p_start date)
@@ -81,14 +125,11 @@ begin
 
   return (
     with roster as (
-      select gp.player_id, p.display_name as player_name, a.user_id
-        from public.coaching_group_players gp
-        join public.players p on p.id = gp.player_id
-        left join public.coaching_player_accounts a using (group_id, player_id)
-       where gp.group_id = p_group_id
-         and (p_player_id is null or (gp.player_id = p_player_id and a.user_id = auth.uid()))
+      select * from public.physical_roster(p_group_id) r
+       where p_player_id is null or (r.player_id = p_player_id and r.user_id = auth.uid())
     )
     select jsonb_build_object(
+      'pilot', (select pilot from public.physical_groups where group_id = p_group_id),
       'players', coalesce((select jsonb_agg(jsonb_build_object(
         'player_id', player_id, 'player_name', player_name) order by player_name, player_id)
         from roster), '[]'::jsonb),

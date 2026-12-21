@@ -25,6 +25,8 @@ button:disabled{opacity:.55;cursor:default}
 .physicalList li>*{margin-bottom:4px}
 .physicalList button{width:100%;display:grid;gap:4px;text-align:left}
 .physicalInfo{font-size:14px;color:var(--neutral-text);font-weight:450}
+.pilotToggle{display:flex;align-items:center;gap:8px;min-height:44px;cursor:pointer}
+.pilotToggle input[type=checkbox]{width:20px;height:20px;min-height:20px;margin:0;flex-shrink:0}
 .physicalDone{color:var(--success-text)}
 summary{cursor:pointer;font-weight:650;padding:10px 0}
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-panel);width:min(520px,96%);max-height:92dvh;overflow:auto;padding:18px}

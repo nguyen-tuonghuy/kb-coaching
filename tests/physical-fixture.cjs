@@ -5,7 +5,7 @@ const {join} = require('node:path');
 const [group, player, user, trainer, coach, other, peer, second, replacement] =
   Array.from({length: 9}, (_, i) => '00000000-0000-4000-8000-00000000000' + (i + 1));
 
-async function setup() {
+async function setup({enabled = true} = {}) {
   const db = new PGlite();
   try {
     await db.exec(`
@@ -16,9 +16,9 @@ async function setup() {
         select nullif(current_setting('test.uid',true),'')::uuid
       $$;
       create table auth.users(id uuid primary key);
-      create table public.players(id uuid primary key, display_name text);
+      create table public.players(id uuid primary key, display_name text, active boolean default true);
       create table public.coaching_groups(id uuid primary key, name text);
-      create table public.coaching_group_players(group_id uuid, player_id uuid, primary key(group_id,player_id));
+      create table public.coaching_group_players(group_id uuid, player_id uuid, active boolean default true, primary key(group_id,player_id));
       create table public.coaching_group_coaches(group_id uuid, user_id uuid, primary key(group_id,user_id));
       create table public.coaching_player_accounts(group_id uuid, player_id uuid, user_id uuid,
         primary key(group_id,player_id), unique(group_id,user_id));
@@ -31,6 +31,7 @@ async function setup() {
     `);
     await db.exec(readFileSync(join(__dirname, '../supabase/migrations/20261220221500_physical_preparation.sql'), 'utf8'));
     await db.query('insert into public.physical_trainers values ($1,$2)', [group,trainer]);
+    if (enabled) await db.query('insert into public.physical_groups values ($1,true,false)', [group]);
     return db;
   } catch (e) {
     await db.close();
