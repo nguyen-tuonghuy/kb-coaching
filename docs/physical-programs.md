@@ -10,6 +10,6 @@ Le script classique expose `PhysicalPrograms.list(monday, startDay, cycleDay)`. 
 
 En V1.2, l'approche retenue est une comparaison individuelle aux 14 jours précédents (voir le calcul du suivi hebdomadaire). L'ancien auxiliaire fondé sur un score absolu ne correspond donc pas à la règle métier cible. Il n'est utilisé par aucun écran. Une réduction de volume de 20 % a été demandée pour la fatigue globale modérée, et une réduction d'intensité pour la fatigue centrale. Les seuils de détection, la distinction des deux types de fatigue, la réduction d'intensité par type de séance, le cas de 30 % et la combinaison des règles restent à confirmer.
 
-Le joueur peut déclarer une séance initiale, adaptée par lui-même ou remplacée. Le journal enregistre toujours le statut, la durée et le RPE réellement renseignés. Les prescriptions et chronomètres restent identiques tant qu'aucune règle d'adaptation n'est validée.
+Le journal enregistre toujours le statut, la durée et le RPE réellement renseignés. La saisie d’une séance programmée ne propose plus de choix de statut : une nouvelle saisie est enregistrée comme séance initiale et une modification conserve le statut historique existant. Les prescriptions et chronomètres restent identiques tant qu'aucune règle d'adaptation n'est validée, aucun calcul automatique n'est activé et aucun bouton de choix d’adaptation n'est affiché.
 
 Contrôle local sans réseau avec `node --test tests/physical-programs.test.cjs`.
