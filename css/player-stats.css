@@ -87,7 +87,24 @@ select,input,textarea{background:#fff!important;color:var(--text)!important;bord
 .trainingSummary .field{min-width:0;grid-template-columns:minmax(0,1fr)}
 .trainingSummary .metric{overflow-wrap:anywhere}
 .trainingSummary h2{margin:0;font-size:18px}
+.trainingFilters{display:flex;gap:8px;flex-wrap:wrap}
+.trainingFilter{background:#fff;border:1px solid var(--line);border-radius:999px;padding:8px 12px}
+.trainingFilter.active{background:var(--primary);border-color:var(--primary);color:#fff;font-weight:700}
+.trainingPersonalEntry{border:1px solid var(--line);border-radius:14px;background:var(--panel2);padding:14px;display:grid;gap:12px}
+.trainingPersonalEntry h2{margin:0;font-size:18px}
+.trainingPersonalEntry p{margin:0}
+.personalResultForm{display:grid;gap:12px}
+.miniGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+.miniGrid.trainingCountGrid{grid-template-columns:repeat(3,minmax(0,1fr))}
+.trainingPersonalActions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.trainingPersonalActions .small{min-width:0;overflow-wrap:anywhere}
 .trainingHistory{list-style:none;padding:0;margin:0}
 .trainingHistory li{display:flex;justify-content:space-between;align-items:baseline;gap:6px 16px;flex-wrap:wrap;padding:12px 0;border-bottom:1px solid var(--line)}
 .trainingHistory time{font-weight:700}
-@media(max-width:680px){.statsChoices{grid-template-columns:1fr}.statsChoices a{padding:16px}.trainingHistory li{display:grid}}
+.trainingHistoryMain{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 12px;min-width:0}
+.trainingSourceTag{font-size:12px;border:1px solid var(--line);border-radius:999px;padding:3px 8px;background:var(--panel2);color:var(--muted);overflow-wrap:anywhere}
+.trainingHistoryItem.personal .trainingSourceTag{border-color:var(--info-border);background:var(--info-bg);color:var(--info)}
+.trainingHistoryNote{flex-basis:100%;overflow-wrap:anywhere;white-space:pre-wrap}
+.trainingHistoryActions{display:flex;gap:8px;flex-wrap:wrap}
+.trainingHistoryActions button{padding:7px 11px}
+@media(max-width:680px){.statsChoices{grid-template-columns:1fr}.statsChoices a{padding:16px}.trainingHistory li{display:grid}.miniGrid.trainingCountGrid,.miniGrid{grid-template-columns:1fr}.trainingPersonalActions{align-items:stretch}.trainingPersonalActions button{width:100%}.trainingHistoryActions{width:100%}.trainingHistoryActions button{flex:1 1 auto}}

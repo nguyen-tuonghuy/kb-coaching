@@ -20,7 +20,7 @@ function returnToIndexWithoutReload(){
 }
 
 
-const state={user:null,accesses:[],matchStatsGroups:[],groupId:null,playerId:null,playerName:'',groupName:'',isCoach:false,matches:[],selected:[],scope:'all',restartLocation:'all',request:0};
+const state={user:null,accesses:[],matchStatsGroups:[],groupId:null,playerId:null,playerName:'',groupName:'',isCoach:false,matches:[],selected:[],scope:'all',restartLocation:'all',request:0,trainingData:null,trainingExercises:[],trainingFilter:'all',trainingExercise:null,personalEditing:null,personalBusy:false,personalRequestId:null};
 
 function err(e){return e?.message||String(e)||'Erreur'}
 function formatDateShort(v){if(!v)return'';try{return new Date(v+'T12:00:00').toLocaleDateString('fr-FR',{day:'2-digit',month:'2-digit',year:'2-digit'})}catch{return String(v)}}
@@ -169,7 +169,110 @@ function trainingRate(rows,key,label){
   return metric(label,display,total===events&&attempts?sample:`Total · ${total??'—'} · ${sample}`);
 }
 
-function exerciseDetails(rows){
+function localDateValue(date=new Date()){
+  const y=date.getFullYear(),m=String(date.getMonth()+1).padStart(2,'0'),d=String(date.getDate()).padStart(2,'0');
+  return `${y}-${m}-${d}`;
+}
+function newRequestId(){
+  const c=typeof crypto!=='undefined'?crypto:(window.crypto||null);
+  if(c&&typeof c.randomUUID==='function')return c.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g,ch=>{
+    const n=Math.floor(Math.random()*16),v=ch==='x'?n:(n&3|8);
+    return v.toString(16);
+  });
+}
+function confirmAction(message){
+  if(typeof window!=='undefined'&&typeof window.confirm==='function')return window.confirm(message);
+  if(typeof confirm==='function')return confirm(message);
+  return false;
+}
+function personalCountsError(successes,attempts,directFaults){
+  const values=[successes,attempts,directFaults].map(value=>value==null||value===''?null:Number(value));
+  if(values.some(value=>value!==null&&(!Number.isInteger(value)||value<0||value>2147483647))){
+    return 'Saisis des nombres entiers positifs ou nuls.';
+  }
+  const [successCount,attemptCount,faultCount]=values;
+  if(faultCount!==null&&attemptCount!==null&&(successCount??0)+faultCount>attemptCount){
+    return 'Les réussites et les fautes directes ne peuvent pas dépasser les tentatives.';
+  }
+  return '';
+}
+function trainingMeasurementLabel(type){
+  return ({success_attempts:'Réussites / tentatives',count:'Nombre',time_seconds:'Temps (s)',distance:'Distance',score:'Score',rating_5:'Note / 5',rating_10:'Note / 10'})[type]||'Valeur';
+}
+function normalizedVariant(value){return String(value??'').trim()}
+function trainingPercent(value){
+  const n=Number(value);
+  if(value==null||!Number.isFinite(n))return'—';
+  return `${(Math.round(n*10)/10).toLocaleString('fr-FR',{maximumFractionDigits:1})} %`;
+}
+function trainingAggregateRate(rows){
+  let successes=0,attempts=0;
+  for(const row of rows){
+    if(row.measurement_type!=='success_attempts')continue;
+    if(row.successes==null||!(Number(row.attempts)>0))continue;
+    successes+=Number(row.successes);
+    attempts+=Number(row.attempts);
+  }
+  if(!attempts)return null;
+  return {rate:100*successes/attempts,sample:`${successes} sur ${attempts} tentative${attempts>1?'s':''}`};
+}
+function trainingRows(data){
+  const official=(Array.isArray(data?.results)?data.results:[]).map(row=>({
+    ...row,
+    source:row.source==='personal'?'personal':'group',
+    variant:normalizedVariant(row.variant)
+  }));
+  const personal=(Array.isArray(data?.personal_results)?data.personal_results:[]).map(row=>({
+    ...row,
+    source:'personal',
+    variant:normalizedVariant(row.variant),
+    declared_by_player:true
+  }));
+  return [...official,...personal];
+}
+function trainingExercises(data,rows){
+  const map=new Map();
+  for(const exercise of Array.isArray(data?.exercises)?data.exercises:[]){
+    if(!exercise?.id)continue;
+    map.set(exercise.id,{id:exercise.id,name:exercise.name||'Exercice',measurement_type:exercise.measurement_type||'success_attempts'});
+  }
+  for(const row of rows){
+    if(!row?.exercise_id||map.has(row.exercise_id))continue;
+    map.set(row.exercise_id,{id:row.exercise_id,name:row.exercise_name||'Exercice',measurement_type:row.measurement_type||'success_attempts'});
+  }
+  return [...map.values()].sort((a,b)=>a.name.localeCompare(b.name,'fr'));
+}
+function groupTrainingRows(rows){
+  const groups=new Map();
+  for(const row of rows){
+    if(!row?.exercise_id)continue;
+    const variant=normalizedVariant(row.variant);
+    const key=`${row.exercise_id}\u0000${variant}`;
+    if(!groups.has(key)){
+      groups.set(key,{
+        key,exercise_id:row.exercise_id,variant,
+        label:(row.exercise_name||'Exercice')+(variant?` · ${variant}`:''),
+        rows:[]
+      });
+    }
+    groups.get(key).rows.push(row);
+  }
+  const list=[...groups.values()].sort((a,b)=>a.label.localeCompare(b.label,'fr'));
+  for(const group of list){
+    group.rows.sort((a,b)=>{
+      const byDate=String(b.trained_on||'').localeCompare(String(a.trained_on||''));
+      if(byDate)return byDate;
+      return String(b.created_at||'').localeCompare(String(a.created_at||''));
+    });
+    group.optionValue=group.variant?`${group.exercise_id}|variant:${group.variant}`:group.exercise_id;
+  }
+  return list;
+}
+function trainingSourceLabel(source){
+  return source==='personal'?'Entraînement personnel':'Entraînement officiel du groupe';
+}
+function exerciseDetails(rows,{canManage=false,isCoach=false}={}){
   const type=rows[0].measurement_type;
   const counts=type==='success_attempts';
   const suffix=({time_seconds:' s',rating_5:' / 5',rating_10:' / 10'})[type]||'';
@@ -184,34 +287,301 @@ function exerciseDetails(rows){
   }
   const history=rows.map(r=>{
     const result=counts?`Réussites · ${r.successes??'—'}/${r.attempts??'—'} · Fautes directes · ${r.direct_faults??'—'}`:value(r.numeric_value);
-    return `<li><time datetime="${esc(r.trained_on)}">${esc(formatDateShort(r.trained_on))}</time><span>${esc(result)}</span></li>`;
+    const source=r.source==='personal'?'personal':'group';
+    const declared=isCoach&&source==='personal'?' · Déclaré par le joueur':'';
+    const note=r.note?`<div class="small trainingHistoryNote">${esc(r.note)}</div>`:'';
+    const actions=canManage&&source==='personal'&&r.id?`<div class="trainingHistoryActions"><button type="button" data-personal-edit="${esc(r.id)}">Modifier</button><button type="button" class="dangerAction" data-personal-delete="${esc(r.id)}">Supprimer</button></div>`:'';
+    return `<li class="trainingHistoryItem ${source}" data-history-source="${source}"><div class="trainingHistoryMain"><time datetime="${esc(r.trained_on)}">${esc(formatDateShort(r.trained_on))}</time><span class="trainingSourceTag">${esc(trainingSourceLabel(source))}${declared}</span><span>${esc(result)}</span>${note}</div>${actions}</li>`;
   }).join('');
   return `<div class="mainMetrics">${summary}</div>
     ${counts?'<div class="small">Chaque taux utilise les tentatives des résultats où la valeur est renseignée. Un tiret indique une donnée manquante.</div>':''}
     <h2>Historique de l’exercice</h2><ul class="trainingHistory">${history}</ul>`;
 }
-
+function autoGrowPersonalNote(el){
+  if(!el||!el.style)return;
+  el.style.height='auto';
+  const height=Number(el.scrollHeight);
+  if(Number.isFinite(height)&&height>0)el.style.height=`${Math.max(52,height+2)}px`;
+}
+function personalMeasurementFieldsHtml(exercise,values={}){
+  if(!exercise)return'';
+  if(exercise.measurement_type==='success_attempts'){
+    return `<div class="miniGrid trainingCountGrid personalCountGrid">
+      <div class="field"><label for="personalSuccesses">Réussites</label><input id="personalSuccesses" type="number" min="0" step="1" inputmode="numeric" value="${esc(values.successes??'')}"></div>
+      <div class="field"><label for="personalAttempts">Tentatives</label><input id="personalAttempts" type="number" min="0" step="1" inputmode="numeric" value="${esc(values.attempts??'')}"></div>
+      <div class="field"><label for="personalDirectFaults">Fautes directes</label><input id="personalDirectFaults" type="number" min="0" step="1" inputmode="numeric" value="${esc(values.direct_faults??'')}"></div>
+    </div>`;
+  }
+  const max=exercise.measurement_type==='rating_5'?' max="5"':exercise.measurement_type==='rating_10'?' max="10"':'';
+  return `<div class="field"><label for="personalValue">${esc(trainingMeasurementLabel(exercise.measurement_type))}</label><input id="personalValue" type="number" min="0" step="any" inputmode="decimal"${max} value="${esc(values.numeric_value??'')}"></div>`;
+}
+function personalFormHtml(exercises){
+  const editing=state.personalEditing;
+  const selectedExercise=(editing&&exercises.some(ex=>ex.id===editing.exercise_id))?editing.exercise_id:(exercises[0]?.id||'');
+  const exercise=exercises.find(ex=>ex.id===selectedExercise)||exercises[0];
+  const values=editing&&editing.exercise_id===exercise?.id?editing:{};
+  const options=exercises.map(ex=>`<option value="${esc(ex.id)}"${ex.id===selectedExercise?' selected':''}>${esc(ex.name)}</option>`).join('');
+  return `<section class="trainingPersonalEntry" aria-labelledby="personalResultTitle">
+    <h2 id="personalResultTitle">${editing?'Modifier un résultat personnel':'Ajouter un résultat personnel'}</h2>
+    <p class="small">Tes résultats personnels restent séparés des entraînements officiels du groupe et n’alimentent jamais les statistiques collectives.</p>
+    <form id="personalResultForm" class="personalResultForm" novalidate>
+      <div class="field"><label for="personalExercise">Exercice</label><select id="personalExercise">${options}</select></div>
+      <div class="field"><label for="personalVariant">Variante (facultative)</label><input id="personalVariant" type="text" maxlength="120" value="${esc(editing?.variant||'')}"></div>
+      <div class="field"><label for="personalDate">Date</label><input id="personalDate" type="date" value="${esc(editing?.trained_on||localDateValue())}"></div>
+      <div id="personalMeasurementFields">${personalMeasurementFieldsHtml(exercise,values)}</div>
+      <div class="field"><label for="personalNote">Commentaire (facultatif)</label><textarea id="personalNote" rows="2" maxlength="2000">${esc(editing?.note||'')}</textarea></div>
+      <div class="trainingPersonalActions">
+        <button type="submit" class="primary" id="personalSubmit">${editing?'Enregistrer les modifications':'Enregistrer mon résultat'}</button>
+        ${editing?'<button type="button" id="personalCancel">Annuler</button>':''}
+        <span class="small" id="personalStatus" role="status"></span>
+      </div>
+    </form>
+  </section>`;
+}
+function qsa(selector){
+  const content=$('#content');
+  if(content&&typeof content.querySelectorAll==='function')return[...content.querySelectorAll(selector)];
+  return typeof document.querySelectorAll==='function'?[...document.querySelectorAll(selector)]:[];
+}
+function bindTrainingHistoryActions(canManage){
+  if(!canManage)return;
+  qsa('[data-personal-edit]').forEach(button=>{
+    button.onclick=()=>startEditPersonalResult(button.dataset.personalEdit);
+  });
+  qsa('[data-personal-delete]').forEach(button=>{
+    button.onclick=()=>deletePersonalResult(button.dataset.personalDelete);
+  });
+}
+function renderSelectedTrainingExercise(groups,optionValue){
+  const group=groups.find(item=>item.optionValue===optionValue)||groups[0];
+  const box=$('#trainingDetails');
+  if(!box||!group)return;
+  const canManage=!state.isCoach;
+  box.innerHTML=exerciseDetails(group.rows,{canManage,isCoach:state.isCoach});
+  bindTrainingHistoryActions(canManage);
+}
 function renderTraining(data){
+  state.trainingData=data;
   const attendance=(data.attendance||[]).filter(a=>a.present!=null);
   const present=attendance.filter(a=>a.present);
-  const exercises=new Map();
-  for(const r of data.results||[]){
-    if(!exercises.has(r.exercise_id))exercises.set(r.exercise_id,[]);
-    exercises.get(r.exercise_id).push(r);
-  }
-  const choices=[...exercises.values()].sort((a,b)=>a[0].exercise_name.localeCompare(b[0].exercise_name,'fr'));
-  const options=choices.map(([r])=>`<option value="${esc(r.exercise_id)}">${esc(r.exercise_name)}</option>`).join('');
-  const presence=attendance.length?`${present.length}/${attendance.length}`:'—';
+  const allRows=trainingRows(data);
+  state.trainingExercises=trainingExercises(data,allRows);
+  const rows=allRows.filter(row=>state.trainingFilter==='all'||row.source===state.trainingFilter);
+  const groups=groupTrainingRows(rows);
+  const showGroup=state.trainingFilter!=='personal';
+  const presence=showGroup?(attendance.length?`${present.length}/${attendance.length}`:'—'):'—';
+  const aggregate=trainingAggregateRate(rows);
+  const filterButtons=[['all','Tous les résultats'],['group','Entraînements du groupe'],['personal','Entraînements personnels']]
+    .map(([value,label])=>`<button type="button" class="trainingFilter${state.trainingFilter===value?' active':''}" data-training-filter="${value}" aria-pressed="${state.trainingFilter===value}">${label}</button>`).join('');
+  const options=groups.map(group=>`<option value="${esc(group.optionValue)}">${esc(group.label)}</option>`).join('');
+  const formHtml=!state.isCoach&&state.trainingExercises.length?personalFormHtml(state.trainingExercises):'';
   $('#content').innerHTML=`<div class="sheet trainingSummary">
-    <div class="mainMetrics">${metric('Présences',presence,'Séances avec présence renseignée')}
-      ${metric('Dernière présence',formatDateShort(present[0]?.trained_on)||'—')}</div>
-    ${choices.length?`<div class="field"><label for="trainingExercise">Exercice</label><select id="trainingExercise">${options}</select></div>
-      <div id="trainingDetails" class="sheet trainingSummary"></div>`:'<div class="statsEmpty">Aucun résultat d’exercice enregistré.</div>'}
+    <div class="trainingFilters" role="group" aria-label="Filtrer les résultats par provenance">${filterButtons}</div>
+    <div class="mainMetrics">
+      ${metric('Présences',presence,showGroup?'Séances avec présence renseignée':'Entraînements du groupe uniquement')}
+      ${metric('Dernière présence',showGroup?formatDateShort(present[0]?.trained_on)||'—':'—',showGroup?'':'Entraînements du groupe uniquement')}
+      ${metric('Résultats',String(rows.length),state.trainingFilter==='all'?'Tous les résultats':state.trainingFilter==='group'?'Entraînements du groupe':'Entraînements personnels')}
+      ${metric('Taux de réussite',aggregate?trainingPercent(aggregate.rate):'—',aggregate?aggregate.sample:'Aucun résultat Réussites / tentatives')}
+    </div>
+    ${formHtml}
+    ${groups.length?`<div class="field"><label for="trainingExercise">Exercice</label><select id="trainingExercise">${options}</select></div>
+      <div id="trainingDetails" class="sheet trainingSummary"></div>`:'<div class="statsEmpty">Aucun résultat pour ce filtre.</div>'}
   </div>`;
-  if(!choices.length)return;
+  qsa('[data-training-filter]').forEach(button=>{
+    button.onclick=()=>{
+      if(state.trainingFilter===button.dataset.trainingFilter)return;
+      state.trainingFilter=button.dataset.trainingFilter;
+      state.trainingExercise=null;
+      renderTraining(state.trainingData);
+    };
+  });
+  const form=$('#personalResultForm');
+  if(form){
+    form.onsubmit=event=>{event?.preventDefault?.();return submitPersonalResult(event)};
+    const exerciseSelect=$('#personalExercise');
+    if(exerciseSelect){
+      exerciseSelect.onchange=()=>{
+        const exercise=state.trainingExercises.find(ex=>ex.id===exerciseSelect.value);
+        const fields=$('#personalMeasurementFields');
+        if(fields)fields.innerHTML=personalMeasurementFieldsHtml(exercise,{});
+        state.personalRequestId=null;
+      };
+    }
+    if(typeof form.addEventListener==='function'){
+      form.addEventListener('input',()=>{if(!state.personalBusy)state.personalRequestId=null});
+    }
+    const note=$('#personalNote');
+    if(note){
+      autoGrowPersonalNote(note);
+      if(typeof note.addEventListener==='function')note.addEventListener('input',()=>autoGrowPersonalNote(note));
+    }
+    const cancel=$('#personalCancel');
+    if(cancel){
+      cancel.onclick=()=>{
+        state.personalEditing=null;
+        state.personalRequestId=null;
+        renderTraining(state.trainingData);
+      };
+    }
+  }
+  if(!groups.length)return;
   const select=$('#trainingExercise');
-  select.onchange=()=>{$('#trainingDetails').innerHTML=exerciseDetails(exercises.get(select.value))};
-  $('#trainingDetails').innerHTML=exerciseDetails(choices[0]);
+  const selected=(state.trainingExercise&&groups.some(group=>group.optionValue===state.trainingExercise))?state.trainingExercise:groups[0].optionValue;
+  if(select){
+    select.value=selected;
+    select.onchange=()=>{
+      state.trainingExercise=select.value;
+      renderSelectedTrainingExercise(groups,select.value);
+    };
+  }
+  renderSelectedTrainingExercise(groups,selected);
+}
+function setPersonalBusy(busy){
+  const form=$('#personalResultForm');
+  if(!form)return;
+  const controls=typeof form.querySelectorAll==='function'?[...form.querySelectorAll('input,select,textarea,button')]:[];
+  controls.forEach(control=>{control.disabled=busy});
+  const submit=$('#personalSubmit');
+  if(submit)submit.disabled=busy;
+  const cancel=$('#personalCancel');
+  if(cancel)cancel.disabled=busy;
+}
+function setPersonalStatus(message){
+  const status=$('#personalStatus');
+  if(status)status.textContent=message;
+}
+function upsertPersonalResult(saved){
+  if(!saved?.id||!state.trainingData)return;
+  const list=Array.isArray(state.trainingData.personal_results)?state.trainingData.personal_results:(state.trainingData.personal_results=[]);
+  const row={...saved,source:'personal',declared_by_player:true,variant:normalizedVariant(saved.variant)};
+  const index=list.findIndex(item=>item.id===row.id);
+  if(index>=0)list[index]={...list[index],...row};
+  else list.unshift(row);
+  state.trainingExercise=row.exercise_id?(row.variant?`${row.exercise_id}|variant:${row.variant}`:row.exercise_id):state.trainingExercise;
+}
+function startEditPersonalResult(id){
+  if(state.isCoach||state.personalBusy)return;
+  const row=(state.trainingData?.personal_results||[]).find(item=>item.id===id);
+  if(!row)return;
+  state.personalEditing={...row};
+  state.personalRequestId=null;
+  renderTraining(state.trainingData);
+  const form=$('#personalResultForm');
+  if(form&&typeof form.scrollIntoView==='function')form.scrollIntoView({block:'start'});
+  const exercise=$('#personalExercise');
+  if(exercise&&typeof exercise.focus==='function')exercise.focus();
+}
+async function submitPersonalResult(event){
+  event?.preventDefault?.();
+  if(state.personalBusy)return;
+  const form=$('#personalResultForm');
+  if(!form)return;
+  const exerciseId=$('#personalExercise')?.value||'';
+  const exercise=state.trainingExercises.find(item=>item.id===exerciseId);
+  if(!exercise){setPersonalStatus('Choisis un exercice.');return}
+  const date=$('#personalDate')?.value||'';
+  if(!date){setPersonalStatus('Choisis une date.');return}
+  const variant=$('#personalVariant')?.value||'';
+  const note=$('#personalNote')?.value||'';
+  const counts=exercise.measurement_type==='success_attempts';
+  let successes=null,attempts=null,directFaults=null,numericValue=null;
+  if(counts){
+    const successesRaw=$('#personalSuccesses')?.value??'';
+    const attemptsRaw=$('#personalAttempts')?.value??'';
+    const faultsRaw=$('#personalDirectFaults')?.value??'';
+    const issue=personalCountsError(successesRaw,attemptsRaw,faultsRaw);
+    if(issue){setPersonalStatus(issue);return}
+    if(successesRaw===''&&attemptsRaw===''&&faultsRaw===''){setPersonalStatus('Saisis au moins une valeur.');return}
+    successes=successesRaw===''?null:Number(successesRaw);
+    attempts=attemptsRaw===''?null:Number(attemptsRaw);
+    directFaults=faultsRaw===''?null:Number(faultsRaw);
+  }else{
+    const raw=$('#personalValue')?.value??'';
+    if(raw===''){setPersonalStatus('Saisis une valeur.');return}
+    numericValue=Number(raw);
+    if(!Number.isFinite(numericValue)||numericValue<0){setPersonalStatus('Saisis une valeur positive ou nulle.');return}
+    if(exercise.measurement_type==='rating_5'&&numericValue>5||exercise.measurement_type==='rating_10'&&numericValue>10){setPersonalStatus('Valeur hors limites.');return}
+  }
+  const editing=state.personalEditing;
+  const requestId=state.personalRequestId||(state.personalRequestId=newRequestId());
+  state.personalBusy=true;
+  setPersonalBusy(true);
+  setPersonalStatus('Enregistrement…');
+  const groupId=state.groupId;
+  try{
+    const {data,error}=await db.rpc('save_my_training_personal_result',{
+      p_group_id:groupId,
+      p_result_id:editing?.id||null,
+      p_exercise_id:exerciseId,
+      p_trained_on:date,
+      p_variant:variant||null,
+      p_successes:successes,
+      p_attempts:attempts,
+      p_direct_faults:directFaults,
+      p_numeric_value:numericValue,
+      p_note:note||null,
+      p_client_request_id:requestId,
+      p_expected_version:editing?.version??null
+    });
+    if(error)throw error;
+    if(state.groupId!==groupId||state.isCoach)return;
+    if(data?.status==='conflict'){
+      if(data.result)upsertPersonalResult(data.result);
+      state.personalEditing=null;
+      state.personalRequestId=null;
+      renderTraining(state.trainingData);
+      setPersonalStatus('Ce résultat a été modifié ailleurs. La version à jour est affichée.');
+      return;
+    }
+    if(data?.result)upsertPersonalResult(data.result);
+    state.personalEditing=null;
+    state.personalRequestId=null;
+    renderTraining(state.trainingData);
+    setPersonalStatus('Résultat personnel enregistré.');
+  }catch(error){
+    console.warn('[personal training result]',error);
+    setPersonalStatus(err(error)||'Enregistrement impossible.');
+  }finally{
+    state.personalBusy=false;
+    setPersonalBusy(false);
+  }
+}
+async function deletePersonalResult(id){
+  if(state.isCoach||state.personalBusy)return;
+  const row=(state.trainingData?.personal_results||[]).find(item=>item.id===id);
+  if(!row)return;
+  if(!confirmAction('Supprimer ce résultat personnel ? Cette action est définitive.'))return;
+  state.personalBusy=true;
+  setPersonalBusy(true);
+  setPersonalStatus('Suppression…');
+  const groupId=state.groupId;
+  try{
+    const {data,error}=await db.rpc('delete_my_training_personal_result',{
+      p_group_id:groupId,
+      p_result_id:id,
+      p_expected_version:row.version??null
+    });
+    if(error)throw error;
+    if(state.groupId!==groupId||state.isCoach)return;
+    if(data?.status==='conflict'){
+      if(data.result)upsertPersonalResult(data.result);
+      state.personalEditing=null;
+      renderTraining(state.trainingData);
+      setPersonalStatus('Ce résultat a été modifié ailleurs. La version à jour est affichée.');
+      return;
+    }
+    state.trainingData.personal_results=(state.trainingData.personal_results||[]).filter(item=>item.id!==id);
+    if(state.personalEditing?.id===id)state.personalEditing=null;
+    state.personalRequestId=null;
+    renderTraining(state.trainingData);
+    setPersonalStatus('Résultat personnel supprimé.');
+  }catch(error){
+    console.warn('[personal training result delete]',error);
+    setPersonalStatus(err(error)||'Suppression impossible.');
+  }finally{
+    state.personalBusy=false;
+    setPersonalBusy(false);
+  }
 }
 
 function updateLinks(groupId,access){
@@ -233,6 +603,8 @@ async function loadGroup(groupId){
   const token=++state.request;
   state.groupId=groupId;state.scope='all';state.restartLocation='all';
   state.matches=[];state.selected=[];
+  state.trainingData=null;state.trainingExercises=[];state.trainingFilter='all';
+  state.trainingExercise=null;state.personalEditing=null;state.personalBusy=false;state.personalRequestId=null;
   const access=state.accesses.find(a=>a.group_id===groupId);
   updateLinks(groupId,access);
   $('#title').textContent=matchView?'Mes statistiques de match':trainingView?'Mes statistiques d’entraînement':'Mes statistiques';
