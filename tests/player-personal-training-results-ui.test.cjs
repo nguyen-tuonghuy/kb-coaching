@@ -166,6 +166,10 @@ test('consolidation ponderee, variantes, provenance et trois filtres appliques p
 
 test('saisie mobile, validation, anti-double-soumission, modification et suppression confirmee',async()=>{
   const page=await openPage();
+  assert.match(page.content.innerHTML,/Ajouter des résultats personnels/);
+  const openControl=page.get('#content').innerHTML.includes('id="openPersonalForm"');
+  assert.equal(openControl,true);
+  page.get('#openPersonalForm').onclick();
   const form=page.get('#personalResultForm');
   assert.equal(typeof form.onsubmit,'function');
   const today=(()=>{const date=new Date();return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`})();
@@ -178,6 +182,12 @@ test('saisie mobile, validation, anti-double-soumission, modification et suppres
   page.get('#personalAttempts').value='5';
   page.get('#personalDirectFaults').value='0';
   page.get('#personalNote').value='Essai';
+  page.get('#content')._lastButtons['[data-training-filter]']
+    .find(button=>button.dataset.trainingFilter==='group').onclick();
+  assert.match(page.content.innerHTML,/value="2026-11-22"/);
+  assert.match(page.content.innerHTML,/value="A"/);
+  page.get('#content')._lastButtons['[data-training-filter]']
+    .find(button=>button.dataset.trainingFilter==='all').onclick();
   await form.onsubmit({preventDefault(){}});
   assert.equal(page.calls.filter(call=>call.name==='save_my_training_personal_result').length,0);
   assert.match(page.get('#personalStatus').textContent,/ne peuvent pas dépasser/);

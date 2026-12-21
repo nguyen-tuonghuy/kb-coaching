@@ -78,13 +78,15 @@ insert into public.coaching_group_coaches values
   ('${GROUP_A}','${COACH_A}'),
   ('${GROUP_B}','${COACH_B}');
 insert into public.coaching_group_players values
-  ('${GROUP_A}','${ALICE}',true,'group'),
-  ('${GROUP_A}','${BOB}',true,'group'),
-  ('${GROUP_B}','${CHARLIE}',true,'group');
+   ('${GROUP_A}','${ALICE}',true,'group'),
+   ('${GROUP_A}','${BOB}',true,'group'),
+   ('${GROUP_B}','${ALICE}',true,'group'),
+   ('${GROUP_B}','${CHARLIE}',true,'group');
 insert into public.coaching_player_accounts values
-  ('${GROUP_A}','${ALICE}','${ALICE_USER}'),
-  ('${GROUP_A}','${BOB}','${BOB_USER}'),
-  ('${GROUP_B}','${CHARLIE}','${CHARLIE_USER}');
+   ('${GROUP_A}','${ALICE}','${ALICE_USER}'),
+   ('${GROUP_A}','${BOB}','${BOB_USER}'),
+   ('${GROUP_B}','${ALICE}','${ALICE_USER}'),
+   ('${GROUP_B}','${CHARLIE}','${CHARLIE_USER}');
 insert into public.exercises values
   ('${EX_COUNTS}','Passes','success_attempts'),
   ('${EX_TIME}','Vitesse','time_seconds'),
@@ -120,6 +122,7 @@ const requestId=n=>`aaaaaaaa-0000-4000-8000-${String(n).padStart(12,'0')}`;
 test('CRUD personnel, series multiples, variantes, idempotence et resultats officiels intacts',async t=>{
   const db=await makeDB(t);
   await asUser(db,ALICE_USER);
+  const officialBefore=await rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:null});
   const create=(overrides={})=>rpc(db,'save_my_training_personal_result',{
     p_group_id:GROUP_A,p_result_id:null,p_exercise_id:EX_COUNTS,p_trained_on:'2026-11-21',
     p_variant:'  Série A  ',p_successes:53,p_attempts:60,p_direct_faults:2,p_numeric_value:null,
@@ -146,6 +149,8 @@ test('CRUD personnel, series multiples, variantes, idempotence et resultats offi
   assert.equal(stats.player_name,'Alice');
   assert.equal(stats.results.length,1);
   assert.equal(stats.results[0].source,'group');
+  assert.deepEqual(stats.results,officialBefore.results);
+  assert.deepEqual(stats.attendance,officialBefore.attendance);
   assert.equal(stats.personal_results.length,3);
   assert.equal(stats.personal_results.filter(row=>row.variant==='Série A').length,2);
   assert.equal(stats.personal_results.filter(row=>row.variant==='Série B').length,1);
@@ -161,6 +166,16 @@ test('CRUD personnel, series multiples, variantes, idempotence et resultats offi
   assert.equal(updated.result.version,2);
   assert.equal(updated.result.trained_on,'2026-11-22');
   assert.equal(updated.result.variant,'Série C');
+  const replayAfterEdit=await create({p_client_request_id:requestId(1),p_successes:999,p_attempts:1000,p_direct_faults:0});
+  assert.equal(replayAfterEdit.status,'saved');
+  assert.equal(replayAfterEdit.result.id,first.result.id);
+  assert.equal(replayAfterEdit.result.successes,9);
+  const sameRequestOtherGroup=await rpc(db,'save_my_training_personal_result',{
+    p_group_id:GROUP_B,p_result_id:null,p_exercise_id:EX_COUNTS,p_trained_on:'2026-11-22',
+    p_variant:null,p_successes:1,p_attempts:2,p_direct_faults:0,p_numeric_value:null,
+    p_note:null,p_client_request_id:requestId(1),p_expected_version:null
+  });
+  assert.notEqual(sameRequestOtherGroup.result.id,first.result.id);
 
   const conflict=await rpc(db,'save_my_training_personal_result',{
     p_group_id:GROUP_A,p_result_id:first.result.id,p_exercise_id:EX_COUNTS,p_trained_on:'2026-11-22',
@@ -185,7 +200,7 @@ test('CRUD personnel, series multiples, variantes, idempotence et resultats offi
   const official=await db.query('select successes,attempts,numeric_value from public.training_results order by id');
   assert.deepEqual(official.rows,[{successes:8,attempts:10,numeric_value:null}]);
   const remaining=await db.query('select count(*)::int as count from public.training_personal_results');
-  assert.equal(remaining.rows[0].count,2);
+  assert.equal(remaining.rows[0].count,3);
 });
 
 test('validation serveur des compteurs, mesures numeriques et limites',async t=>{
@@ -320,7 +335,10 @@ test('changement d’appartenance preserve l’historique et les stats collectiv
     p_variant:null,p_successes:1,p_attempts:2,p_direct_faults:0,p_numeric_value:null,
     p_note:null,p_client_request_id:requestId(31),p_expected_version:null
   }),{code:'42501'});
-  await assert.rejects(rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:null}),{code:'42501'});
+  const ownHistory=await rpc(db,'get_player_training_stats',{p_group_id:GROUP_A,p_player_id:null});
+  assert.equal(ownHistory.personal_results.length,1);
+  assert.equal(ownHistory.results.length,0);
+  assert.equal(ownHistory.attendance.length,0);
 
   await asAdmin(db);
   await db.query('update public.coaching_group_players set active=true where group_id=$1 and player_id=$2',[GROUP_A,BOB]);

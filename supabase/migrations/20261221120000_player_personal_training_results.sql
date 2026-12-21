@@ -1,6 +1,8 @@
 -- Resultats personnels d'entrainement declares par un joueur.
 -- Table dediee : ces lignes ne sont jamais lues par les statistiques collectives,
 -- les classements, les seances officielles ou les collectes/verrouillages officiels.
+-- Le catalogue d'exercices est actuellement global et lisible par tout compte
+-- authentifie (les migrations du catalogue n'appliquent aucun filtrage par groupe).
 
 begin;
 
@@ -57,8 +59,14 @@ create table if not exists public.training_personal_results (
   constraint training_personal_results_note_length_check check (
     note is null or char_length(note) <= 2000
   ),
-  unique (player_id, client_request_id)
+  unique (group_id, player_id, client_request_id)
 );
+-- Compatibilité avec une première exécution de cette migration qui aurait
+-- créé l'ancienne unicité limitée au joueur.
+alter table public.training_personal_results
+  drop constraint if exists training_personal_results_player_id_client_request_id_key;
+create unique index if not exists training_personal_results_group_player_request_unique
+  on public.training_personal_results(group_id, player_id, client_request_id);
 
 create index if not exists training_personal_results_group_player_date_idx
   on public.training_personal_results(group_id, player_id, trained_on desc, created_at desc);
@@ -167,31 +175,49 @@ DECLARE
   v_name text;
   v_group text;
   v_dataset jsonb;
+  v_active_membership boolean := false;
+  v_can_read_official boolean := false;
 BEGIN
   IF v_uid IS NULL THEN
     RAISE EXCEPTION 'Connexion requise' USING errcode='42501';
   END IF;
 
-  SELECT gp.player_id,p.display_name,g.name INTO STRICT v_player,v_name,v_group
-  FROM public.coaching_group_players gp
-  JOIN public.coaching_groups g ON g.id=gp.group_id
-  JOIN public.players p ON p.id=gp.player_id
-  WHERE gp.group_id=p_group_id AND gp.active
-    AND NOT coalesce((
-      SELECT (to_jsonb(a)->>'hidden_from_stats')::boolean
-      FROM private.training_stats_player_aliases a
-      WHERE a.group_id=gp.group_id AND a.player_id=gp.player_id
-    ),false)
-    AND (
-      (p_player_id IS NULL AND EXISTS (
-        SELECT 1 FROM public.coaching_player_accounts a
-        WHERE a.group_id=gp.group_id AND a.player_id=gp.player_id AND a.user_id=v_uid
-      ))
-      OR (p_player_id IS NOT NULL AND gp.player_id=p_player_id AND EXISTS (
+  IF p_player_id IS NULL THEN
+    -- Un compte joueur conserve l'accès à ses propres résultats personnels
+    -- après son retrait du groupe. L'appartenance active reste requise pour
+    -- lire les présences et les résultats officiels historiques.
+    SELECT a.player_id,p.display_name,g.name,coalesce(gp.active,false),
+      NOT coalesce((
+        SELECT (to_jsonb(alias_row)->>'hidden_from_stats')::boolean
+        FROM private.training_stats_player_aliases alias_row
+        WHERE alias_row.group_id=a.group_id AND alias_row.player_id=a.player_id
+      ),false)
+    INTO STRICT v_player,v_name,v_group,v_active_membership,v_can_read_official
+    FROM public.coaching_player_accounts a
+    JOIN public.coaching_groups g ON g.id=a.group_id
+    JOIN public.players p ON p.id=a.player_id
+    LEFT JOIN public.coaching_group_players gp
+      ON gp.group_id=a.group_id AND gp.player_id=a.player_id
+    WHERE a.group_id=p_group_id AND a.user_id=v_uid;
+    v_can_read_official := v_active_membership AND v_can_read_official;
+  ELSE
+    SELECT gp.player_id,p.display_name,g.name,true
+    INTO STRICT v_player,v_name,v_group,v_active_membership
+    FROM public.coaching_group_players gp
+    JOIN public.coaching_groups g ON g.id=gp.group_id
+    JOIN public.players p ON p.id=gp.player_id
+    WHERE gp.group_id=p_group_id AND gp.player_id=p_player_id AND gp.active
+      AND NOT coalesce((
+        SELECT (to_jsonb(alias_row)->>'hidden_from_stats')::boolean
+        FROM private.training_stats_player_aliases alias_row
+        WHERE alias_row.group_id=gp.group_id AND alias_row.player_id=gp.player_id
+      ),false)
+      AND EXISTS (
         SELECT 1 FROM public.coaching_group_coaches c
         WHERE c.group_id=gp.group_id AND c.user_id=v_uid
-      ))
-    );
+      );
+    v_can_read_official := true;
+  END IF;
 
   WITH sessions AS (
     SELECT s.id,s.trained_on
@@ -208,7 +234,7 @@ BEGIN
       SELECT jsonb_agg(jsonb_build_object('trained_on',s.trained_on,'present',a.present)
         ORDER BY s.trained_on DESC,s.id)
       FROM public.training_attendance a JOIN sessions s ON s.id=a.session_id
-      WHERE a.player_id=v_player
+      WHERE v_can_read_official AND a.player_id=v_player
     ),'[]'::jsonb),
     'results',coalesce((
       SELECT jsonb_agg(jsonb_build_object(
@@ -219,7 +245,7 @@ BEGIN
         ORDER BY s.trained_on DESC,(to_jsonb(r)->>'created_at')::timestamptz DESC NULLS LAST,s.id,r.id)
       FROM public.training_results r JOIN sessions s ON s.id=r.session_id
       JOIN public.exercises e ON e.id=r.exercise_id
-      WHERE r.player_id=v_player
+      WHERE v_can_read_official AND r.player_id=v_player
     ),'[]'::jsonb),
     'personal_results',coalesce((
       SELECT jsonb_agg(jsonb_build_object(
@@ -301,7 +327,8 @@ BEGIN
   -- Rejeu idempotent d'une requête déjà enregistrée (double soumission réseau).
   SELECT * INTO v_existing
   FROM public.training_personal_results r
-  WHERE r.player_id=v_player AND r.client_request_id=p_client_request_id;
+  WHERE r.group_id=p_group_id AND r.player_id=v_player
+    AND r.client_request_id=p_client_request_id;
   IF FOUND THEN
     IF p_result_id IS NOT NULL AND p_result_id<>v_existing.id THEN
       RAISE EXCEPTION 'Identifiant de requête déjà utilisé' USING errcode='23505';
@@ -362,12 +389,13 @@ BEGIN
       (group_id,player_id,exercise_id,trained_on,variant,successes,attempts,direct_faults,numeric_value,note,client_request_id)
     VALUES
       (p_group_id,v_player,p_exercise_id,v_trained_on,v_variant,p_successes,p_attempts,p_direct_faults,p_numeric_value,v_note,p_client_request_id)
-    ON CONFLICT (player_id,client_request_id) DO NOTHING
+    ON CONFLICT (group_id,player_id,client_request_id) DO NOTHING
     RETURNING r.* INTO v_row;
     IF NOT FOUND THEN
       SELECT * INTO v_row
       FROM public.training_personal_results r
-      WHERE r.player_id=v_player AND r.client_request_id=p_client_request_id;
+       WHERE r.group_id=p_group_id AND r.player_id=v_player
+         AND r.client_request_id=p_client_request_id;
       IF NOT FOUND THEN
         RAISE EXCEPTION 'Enregistrement impossible' USING errcode='P0001';
       END IF;
@@ -397,8 +425,7 @@ BEGIN
         attempts=p_attempts,
         direct_faults=p_direct_faults,
         numeric_value=p_numeric_value,
-        note=v_note,
-        client_request_id=p_client_request_id
+        note=v_note
       WHERE r.id=v_row.id
       RETURNING r.* INTO v_row;
     END IF;
