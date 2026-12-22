@@ -1616,3 +1616,79 @@ test('direct faults propagate through player corrections, retrieval, discrepancy
     assert.ok(other.id);
   }finally{await db.close()}
 });
+
+async function installLateAttendance(db){
+  await installDirectFaults(db);
+  await db.exec('reset role');
+  await db.exec(fs.readFileSync(path.join(migrationDir,'20261220090000_training_collection_late_attendance.sql'),'utf8'));
+  await asUser(db,U_COACH);
+}
+
+for(const mode of ['update','insert'])test('late attendance adds a player to open collections only via '+mode,async()=>{
+  const db=await makeDB();
+  try{
+    await installLateAttendance(db);
+    const occurrences=[O1,O2,O3].map((id,i)=>countingExercise(id,i+1));
+    let saved;
+    const save=async(present,results=[])=>{
+      const attendance=[{player_id:P_A,present:true}];
+      if(present!==null)attendance.push({player_id:P_B,present,coach_choice:true});
+      saved=await one(db,'select * from save_training_session_with_attendance_choices($1,false)',[json({
+        p_editor_instance_id:INSTANCE_A,p_workspace_id:WS_A,p_group_id:G1,p_team_id:TEAM_A,
+        p_trained_on:'2026-11-01',p_occurrences:occurrences,p_attendance:attendance,
+        p_exercises:occurrences.map(({exercise_id,position})=>({exercise_id,position})),
+        p_results:results,p_force:false,
+        ...(saved&&{p_session_id:saved.session_id,p_lease_token:saved.lease_token,p_expected_version:saved.version})
+      })]);
+      assert.equal(saved.status,'saved');
+    };
+    await save(mode==='update'?false:null,[countingResult(O1,P_A)]);
+    const sid=saved.session_id;
+    for(const {id} of occurrences)await db.query('select open_training_player_collection($1,$2)',[sid,id]);
+    await db.query('select retrieve_training_player_results($1,$2,$3,$4,$5)',[sid,O3,O_NEW,INSTANCE_A,saved.lease_token]);
+    saved.version=(await one(db,'select version from training_sessions where id=$1',[sid])).version;
+    const tasks=()=>rows(db,'select occurrence_id from get_my_training_result_tasks($1) order by occurrence_id',[G1]);
+    const submit=id=>one(db,'select submit_my_training_result($1,3,7,null,null,$2,null) as result',[id,id]);
+    const details=()=>rows(db,'select * from get_training_player_collection_details($1) order by occurrence_id,player_id',[sid]);
+    await asUser(db,U_NONE);
+    await submit(O1);
+    await asUser(db,U_OTHER);
+    assert.deepEqual(await tasks(),[]);
+    await asUser(db,U_COACH);
+    const original=await details();
+    assert.equal(original.length,3);
+    await save(true);
+    await save(true);
+    const after=await details();
+    assert.equal(after.length,5);
+    assert.deepEqual(after.filter(row=>row.player_id===P_A),original);
+    await asUser(db,U_OTHER);
+    assert.deepEqual(await tasks(),[{occurrence_id:O1},{occurrence_id:O2}]);
+    assert.deepEqual(await rows(db,'select * from get_my_training_result_tasks($1)',[G2]),[]);
+    assert.equal((await submit(O1)).result.state,'saved');
+    assert.equal((await submit(O2)).result.state,'saved');
+    await assert.rejects(submit(O3),{code:'55000'});
+  }finally{await db.close()}
+});
+
+test('late attendance by a workspace editor without coach rights grants no task',async()=>{
+  const db=await makeDB();
+  try{
+    await installLateAttendance(db);
+    const saved=await saveG2(db,{playerResults:true,attendance:[{player_id:P_A,present:true}],
+      exercises:[{exercise_id:EX1,position:1}],occurrences:[countingExercise(O1,1)]});
+    const sid=saved.session_id;
+    await db.query('select open_training_player_collection($1,$2)',[sid,O1]);
+    await db.query('select release_training_session_lease($1,$2,$3)',[sid,INSTANCE_A,saved.lease_token]);
+    await asUser(db,U_EDITOR);
+    const lease=await acquireLease(db,sid,INSTANCE_B);
+    await db.exec('begin');
+    await db.query('select activate_training_session_lease($1,$2,$3)',[sid,INSTANCE_B,lease.lease_token]);
+    await db.query('insert into training_attendance(session_id,player_id,present) values($1,$2,true)',[sid,P_B]);
+    await db.exec('commit');
+    await asUser(db,U_OTHER);
+    assert.deepEqual(await rows(db,'select * from get_my_training_result_tasks($1)',[G1]),[]);
+    await asUser(db,U_COACH);
+    assert.deepEqual(await rows(db,'select player_id from get_training_player_collection_details($1)',[sid]),[{player_id:P_A}]);
+  }finally{await db.close()}
+});
